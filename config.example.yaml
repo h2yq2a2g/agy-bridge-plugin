@@ -1,0 +1,52 @@
+# Recommended CLIProxyAPI (v8.1.29+) configuration for agy-bridge + agy-bridge-plugin.
+# Merge these sections into your CPA config.yaml.
+
+# 1. Native v8 session pinning & subagent isolation
+#    Keeps each Antigravity conversation and its subagents pinned to one credential/machine profile.
+routing:
+  strategy: round-robin
+  session-affinity: true
+  session-affinity-ttl: "90m"
+  session-affinity-subagents: true
+  session-affinity-rebind-on: "quota"
+
+# 2. Load agy-bridge-plugin
+#    Copy/rename compiled library to:
+#      Windows: ./plugins/agy-bridge-plugin.dll
+#      Linux:   ./plugins/agy-bridge-plugin.so
+#      macOS:   ./plugins/agy-bridge-plugin.dylib
+plugins:
+  enabled: true
+  dir: "./plugins"
+  configs:
+    agy-bridge-plugin:
+      enabled: true
+
+      # When true, model-list filtering & parity headers target agy-bridge clients only.
+      # When false (default), all /v1beta/models and Gemini requests benefit from Google parity.
+      only_agy_bridge_clients: false
+
+      # Optional list of CPA providers whose models should appear in /v1beta/models.
+      # Leave empty to expose all providers, or set ["antigravity"] for strict Antigravity-only parity.
+      filter_providers: []
+
+      # Optional glob patterns (supports `*`) to hide models from /v1beta/models.
+      exclude_model_patterns: []
+
+      # Inject Google Gemini `thinking` capability boolean + token/modality defaults on /v1beta/models.
+      inject_thinking_metadata: true
+
+      # Strip CPA-internal `cpaUsageMetadata` / `cpa_usage_metadata` from Gemini JSON & SSE responses.
+      strip_internal_usage_fields: true
+
+      # Preserve Google Gemini response fields (including missing `modelVersion`) while leaving thoughtSignature untouched.
+      preserve_stream_parity: true
+
+      # Soft per-auth concurrency ceiling used by SessionBindingAdvisor when assigning new sessions.
+      max_in_flight_per_auth: 2
+
+      # Spread newly created sessions across distinct credentials within this window (seconds).
+      session_spread_window_sec: 120
+
+      # Prefer credentials that have their own non-shared proxy_url and unique user_agent.
+      prefer_isolated_proxy_auths: true

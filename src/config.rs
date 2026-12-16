@@ -1,0 +1,187 @@
+//! Plugin configuration, YAML parsing, and Schema v15 metadata declaration.
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::abi::{ConfigField, PluginMetadata, RpcCapabilities, RpcRegistration, SCHEMA_VERSION};
+
+pub const PLUGIN_NAME: &str = "agy-bridge-plugin";
+pub const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PLUGIN_AUTHOR: &str = "h2yq2a2g";
+pub const PLUGIN_REPO: &str = "https://github.com/h2yq2a2g/agy-bridge-plugin";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PluginConfig {
+    /// When true, model-list filtering and response parity apply only to requests
+    /// bearing `X-Agy-Bridge-Client`. Defaults to false so any Gemini client benefits.
+    pub only_agy_bridge_clients: bool,
+
+    /// Optional allow-list of CPA providers whose models appear in `/v1beta/models`
+    /// (for example `["antigravity"]`). Empty means keep all providers.
+    pub filter_providers: Vec<String>,
+
+    /// Case-insensitive glob patterns (supporting `*`) excluded from `/v1beta/models`.
+    pub exclude_model_patterns: Vec<String>,
+
+    /// Inject Google Gemini `thinking` capability boolean plus missing token/modality metadata.
+    pub inject_thinking_metadata: bool,
+
+    /// Strip CPA-internal `cpaUsageMetadata` / `cpa_usage_metadata` from Gemini responses and SSE chunks.
+    pub strip_internal_usage_fields: bool,
+
+    /// Fill missing `modelVersion` on Gemini responses while preserving thought signatures verbatim.
+    pub preserve_stream_parity: bool,
+
+    /// Soft concurrency ceiling per credential used by `SessionBindingAdvisor` for new sessions.
+    pub max_in_flight_per_auth: usize,
+
+    /// Window (in seconds) during which newly created sessions prefer other credentials.
+    pub session_spread_window_sec: u64,
+
+    /// Prefer credentials configured with a dedicated (non-shared) `proxy_url` and unique `user_agent`.
+    pub prefer_isolated_proxy_auths: bool,
+}
+
+impl Default for PluginConfig {
+    fn default() -> Self {
+        Self {
+            only_agy_bridge_clients: false,
+            filter_providers: Vec::new(),
+            exclude_model_patterns: Vec::new(),
+            inject_thinking_metadata: true,
+            strip_internal_usage_fields: true,
+            preserve_stream_parity: true,
+            max_in_flight_per_auth: 2,
+            session_spread_window_sec: 120,
+            prefer_isolated_proxy_auths: true,
+        }
+    }
+}
+
+impl PluginConfig {
+    /// Parses plugin YAML configuration bytes from CPA `plugin.register` / `plugin.reconfigure`.
+    pub fn from_yaml_bytes(raw: &[u8]) -> Result<Self, String> {
+        let trimmed = std::str::from_utf8(raw)
+            .map_err(|e| format!("config_yaml is not valid utf-8: {e}"))?
+            .trim();
+        if trimmed.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut parsed: Self =
+            serde_yaml::from_str(trimmed).map_err(|e| format!("parse config_yaml: {e}"))?;
+        parsed.normalize();
+        Ok(parsed)
+    }
+
+    pub fn normalize(&mut self) {
+        self.filter_providers = self
+            .filter_providers
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        self.exclude_model_patterns = self
+            .exclude_model_patterns
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if self.max_in_flight_per_auth == 0 {
+            self.max_in_flight_per_auth = 1;
+        }
+    }
+}
+
+/// Builds the Schema v15 `plugin.register` / `plugin.reconfigure` response payload.
+pub fn build_registration() -> RpcRegistration {
+    RpcRegistration {
+        schema_version: SCHEMA_VERSION,
+        metadata: PluginMetadata {
+            name: PLUGIN_NAME.to_string(),
+            version: PLUGIN_VERSION.to_string(),
+            author: PLUGIN_AUTHOR.to_string(),
+            git_hub_repository: PLUGIN_REPO.to_string(),
+            logo: String::new(),
+            config_fields: vec![
+                ConfigField {
+                    name: "only_agy_bridge_clients".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(false)),
+                    enum_values: Vec::new(),
+                    description: "Apply model filtering and response parity only to requests carrying X-Agy-Bridge-Client.".to_string(),
+                },
+                ConfigField {
+                    name: "filter_providers".to_string(),
+                    field_type: "array".to_string(),
+                    default: Some(json!([])),
+                    enum_values: Vec::new(),
+                    description: "Optional list of CPA provider keys (e.g. [\"antigravity\"]) allowed in /v1beta/models.".to_string(),
+                },
+                ConfigField {
+                    name: "exclude_model_patterns".to_string(),
+                    field_type: "array".to_string(),
+                    default: Some(json!([])),
+                    enum_values: Vec::new(),
+                    description: "Optional wildcard patterns (supporting `*`) excluded from /v1beta/models.".to_string(),
+                },
+                ConfigField {
+                    name: "inject_thinking_metadata".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(true)),
+                    enum_values: Vec::new(),
+                    description: "Inject Google Gemini `thinking` capability boolean and missing token/modality metadata into /v1beta/models.".to_string(),
+                },
+                ConfigField {
+                    name: "strip_internal_usage_fields".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(true)),
+                    enum_values: Vec::new(),
+                    description: "Remove CPA-internal cpaUsageMetadata / cpa_usage_metadata keys from Gemini responses and SSE chunks.".to_string(),
+                },
+                ConfigField {
+                    name: "preserve_stream_parity".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(true)),
+                    enum_values: Vec::new(),
+                    description: "Ensure Google Gemini response parity (such as modelVersion) while leaving thoughtSignature untouched.".to_string(),
+                },
+                ConfigField {
+                    name: "max_in_flight_per_auth".to_string(),
+                    field_type: "integer".to_string(),
+                    default: Some(json!(2)),
+                    enum_values: Vec::new(),
+                    description: "Soft per-credential in-flight concurrency ceiling used by SessionBindingAdvisor when assigning new sessions.".to_string(),
+                },
+                ConfigField {
+                    name: "session_spread_window_sec".to_string(),
+                    field_type: "integer".to_string(),
+                    default: Some(json!(120)),
+                    enum_values: Vec::new(),
+                    description: "Seconds within which newly created sessions prefer spreading across distinct credentials.".to_string(),
+                },
+                ConfigField {
+                    name: "prefer_isolated_proxy_auths".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(true)),
+                    enum_values: Vec::new(),
+                    description: "Prefer credentials with a dedicated non-shared proxy_url and unique user_agent during new session assignment.".to_string(),
+                },
+            ],
+        },
+        capabilities: RpcCapabilities {
+            request_interceptor: true,
+            request_interceptor_omit_body_before: true,
+            request_interceptor_omit_body_after: true,
+            request_lifecycle_plugin: true,
+            response_interceptor: true,
+            response_interceptor_omit_request_bodies: true,
+            response_stream_interceptor: true,
+            stream_chunk_omit_request_bodies_on_header_init: true,
+            session_binding_advisor: true,
+            session_binding_outcome_observer: true,
+            usage_plugin: true,
+            management_api: true,
+        },
+    }
+}
