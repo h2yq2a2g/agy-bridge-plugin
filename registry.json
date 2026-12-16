@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "agy-bridge-plugin",
+      "name": "Agy Bridge Companion",
+      "description": "Google Gemini/Antigravity /v1beta/models parity, response/SSE cleanup, and multi-auth machine isolation advisor for agy-bridge.",
+      "author": "h2yq2a2g",
+      "version": "0.1.0",
+      "repository": "https://github.com/h2yq2a2g/agy-bridge-plugin",
+      "homepage": "https://github.com/h2yq2a2g/agy-bridge-plugin",
+      "license": "MIT",
+      "tags": [
+        "antigravity",
+        "gemini",
+        "agy-bridge",
+        "isolation",
+        "parity"
+      ]
+    }
+  ]
+}

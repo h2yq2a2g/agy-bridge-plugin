@@ -27,12 +27,15 @@ use crate::abi::{
     write_buffer,
 };
 use crate::advisor::AdvisorState;
-use crate::config::{PLUGIN_NAME, PLUGIN_VERSION, PluginConfig, build_registration};
+use crate::config::{
+    PLUGIN_NAME, PLUGIN_VERSION, PluginConfig, build_registration, negotiate_schema_version,
+};
 
 #[derive(Default)]
 pub struct PluginRuntime {
     pub config: PluginConfig,
     pub advisor: AdvisorState,
+    pub negotiated_schema: u32,
 }
 
 static RUNTIME: OnceLock<Mutex<PluginRuntime>> = OnceLock::new();
@@ -164,20 +167,24 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 }
             }
 
+            let effective_schema = negotiate_schema_version(lifecycle.schema_version);
+            rt.negotiated_schema = effective_schema;
+
             host_log(
                 "info",
                 &format!(
-                    "{PLUGIN_NAME} v{PLUGIN_VERSION} ready ({method}, host_schema={})",
+                    "{PLUGIN_NAME} v{PLUGIN_VERSION} ready ({method}, host_schema={}, effective_schema={effective_schema})",
                     lifecycle.schema_version
                 ),
                 None,
                 Some(json!({
+                    "effective_schema": effective_schema,
                     "inject_thinking_metadata": rt.config.inject_thinking_metadata,
                     "strip_internal_usage_fields": rt.config.strip_internal_usage_fields,
                     "prefer_isolated_proxy_auths": rt.config.prefer_isolated_proxy_auths,
                 })),
             );
-            ok_envelope_bytes(build_registration())
+            ok_envelope_bytes(build_registration(lifecycle.schema_version))
         }
 
         METHOD_PLUGIN_QUIESCE | METHOD_PLUGIN_SHUTDOWN => ok_envelope_bytes(json!({})),
@@ -285,7 +292,8 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let resp = management::handle_management(&req, &rt.config, &mut rt.advisor);
+            let resp =
+                management::handle_management(&req, &rt.config, &mut rt.advisor, rt.negotiated_schema);
             ok_envelope_bytes(resp)
         }
 
@@ -365,6 +373,34 @@ mod tests {
             true
         );
         assert_eq!(rt.config.max_in_flight_per_auth, 3);
+    }
+
+    #[test]
+    fn register_negotiates_schema_v13_for_cpa_v8_1_28_hosts() {
+        let mut rt = PluginRuntime::default();
+        let req = json!({
+            "config_yaml": BASE64.encode(b"inject_thinking_metadata: true\n"),
+            "schema_version": 13,
+        });
+        let raw = dispatch_with_runtime(
+            &mut rt,
+            METHOD_PLUGIN_REGISTER,
+            &serde_json::to_vec(&req).expect("encode req"),
+        );
+        let env = decode_envelope(&raw);
+        assert_eq!(env["ok"], true);
+        assert_eq!(env["result"]["schema_version"], 13);
+        assert_eq!(rt.negotiated_schema, 13);
+        assert_eq!(
+            env["result"]["capabilities"]["response_interceptor_omit_request_bodies"],
+            true
+        );
+        assert!(env["result"]["capabilities"].get("session_binding_advisor").is_none());
+        assert!(
+            env["result"]["capabilities"]
+                .get("session_binding_outcome_observer")
+                .is_none()
+        );
     }
 
     #[test]

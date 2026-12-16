@@ -93,10 +93,23 @@ impl PluginConfig {
     }
 }
 
-/// Builds the Schema v15 `plugin.register` / `plugin.reconfigure` response payload.
-pub fn build_registration() -> RpcRegistration {
+/// Negotiates the highest RPC schema version supported by both this plugin and the CPA host.
+///
+/// CPA hosts reject registrations whose `schema_version` exceeds their own `pluginabi.SchemaVersion`
+/// (e.g., CPA v8.1.28 supports Schema v13; CPA v8.1.29+ supports Schema v15).
+pub fn negotiate_schema_version(host_schema_version: u32) -> u32 {
+    if host_schema_version == 0 {
+        SCHEMA_VERSION
+    } else {
+        host_schema_version.min(SCHEMA_VERSION)
+    }
+}
+
+/// Builds the `plugin.register` / `plugin.reconfigure` response payload tailored to `host_schema_version`.
+pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
+    let effective_schema = negotiate_schema_version(host_schema_version);
     RpcRegistration {
-        schema_version: SCHEMA_VERSION,
+        schema_version: effective_schema,
         metadata: PluginMetadata {
             name: PLUGIN_NAME.to_string(),
             version: PLUGIN_VERSION.to_string(),
@@ -171,15 +184,15 @@ pub fn build_registration() -> RpcRegistration {
         },
         capabilities: RpcCapabilities {
             request_interceptor: true,
-            request_interceptor_omit_body_before: true,
-            request_interceptor_omit_body_after: true,
-            request_lifecycle_plugin: true,
+            request_interceptor_omit_body_before: effective_schema >= 7,
+            request_interceptor_omit_body_after: effective_schema >= 7,
+            request_lifecycle_plugin: effective_schema >= 2,
             response_interceptor: true,
-            response_interceptor_omit_request_bodies: true,
+            response_interceptor_omit_request_bodies: effective_schema >= 13,
             response_stream_interceptor: true,
-            stream_chunk_omit_request_bodies_on_header_init: true,
-            session_binding_advisor: true,
-            session_binding_outcome_observer: true,
+            stream_chunk_omit_request_bodies_on_header_init: effective_schema >= 13,
+            session_binding_advisor: effective_schema >= 14,
+            session_binding_outcome_observer: effective_schema >= 15,
             usage_plugin: true,
             management_api: true,
         },

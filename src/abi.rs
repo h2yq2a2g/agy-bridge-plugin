@@ -406,14 +406,21 @@ pub struct ConfigField {
 #[derive(Debug, Default, Serialize)]
 pub struct RpcCapabilities {
     pub request_interceptor: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub request_interceptor_omit_body_before: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub request_interceptor_omit_body_after: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub request_lifecycle_plugin: bool,
     pub response_interceptor: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub response_interceptor_omit_request_bodies: bool,
     pub response_stream_interceptor: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub stream_chunk_omit_request_bodies_on_header_init: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub session_binding_advisor: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub session_binding_outcome_observer: bool,
     pub usage_plugin: bool,
     pub management_api: bool,

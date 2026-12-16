@@ -66,6 +66,7 @@ pub fn handle_management(
     req: &ManagementRequest,
     cfg: &PluginConfig,
     advisor: &mut AdvisorState,
+    negotiated_schema: u32,
 ) -> ManagementResponse {
     let method = req.method.trim().to_ascii_uppercase();
     let path = req.path.trim().trim_end_matches('/');
@@ -76,14 +77,14 @@ pub fn handle_management(
         if method != "GET" {
             return json_response(405, &json!({"error": "method not allowed"}));
         }
-        return render_public_resource_html(cfg, advisor);
+        return render_public_resource_html(cfg, advisor, negotiated_schema);
     }
 
     if path.ends_with(ROUTE_STATUS) {
         if method != "GET" {
             return json_response(405, &json!({"error": "method not allowed"}));
         }
-        return handle_status(cfg, advisor);
+        return handle_status(cfg, advisor, negotiated_schema);
     }
 
     if path.ends_with(ROUTE_RECOMMENDED_CONFIG) {
@@ -110,7 +111,11 @@ pub fn handle_management(
     )
 }
 
-fn handle_status(cfg: &PluginConfig, advisor: &mut AdvisorState) -> ManagementResponse {
+fn handle_status(
+    cfg: &PluginConfig,
+    advisor: &mut AdvisorState,
+    negotiated_schema: u32,
+) -> ManagementResponse {
     let profiles = advisor.refresh_isolation_profiles(true);
     let now = std::time::Instant::now();
 
@@ -188,13 +193,21 @@ fn handle_status(cfg: &PluginConfig, advisor: &mut AdvisorState) -> ManagementRe
         ));
     }
 
+    let effective_schema = if negotiated_schema == 0 {
+        crate::abi::SCHEMA_VERSION
+    } else {
+        negotiated_schema
+    };
     json_response(
         200,
         &json!({
             "plugin": {
                 "name": PLUGIN_NAME,
                 "version": PLUGIN_VERSION,
-                "schema_version": crate::abi::SCHEMA_VERSION,
+                "schema_version": effective_schema,
+                "max_schema_version": crate::abi::SCHEMA_VERSION,
+                "session_binding_advisor_active": effective_schema >= 14,
+                "session_binding_outcome_observer_active": effective_schema >= 15,
             },
             "config": cfg,
             "advisor": {
@@ -486,7 +499,16 @@ fn handle_recommended_config() -> ManagementResponse {
     )
 }
 
-fn render_public_resource_html(cfg: &PluginConfig, advisor: &AdvisorState) -> ManagementResponse {
+fn render_public_resource_html(
+    cfg: &PluginConfig,
+    advisor: &AdvisorState,
+    negotiated_schema: u32,
+) -> ManagementResponse {
+    let effective_schema = if negotiated_schema == 0 {
+        crate::abi::SCHEMA_VERSION
+    } else {
+        negotiated_schema
+    };
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -508,8 +530,8 @@ fn render_public_resource_html(cfg: &PluginConfig, advisor: &AdvisorState) -> Ma
 </style>
 </head>
 <body>
-  <h1>{PLUGIN_NAME} <small>v{PLUGIN_VERSION}</small></h1>
-  <p>Native CLIProxyAPI Schema v15 companion plugin for <strong>agy-bridge</strong>: Google Gemini/Antigravity <code>/v1beta/models</code> parity, response/SSE cleanup, and multi-auth session isolation advisor.</p>
+  <h1>{PLUGIN_NAME} <small>v{PLUGIN_VERSION} (Schema v{effective_schema})</small></h1>
+  <p>Native CLIProxyAPI companion plugin for <strong>agy-bridge</strong>: Google Gemini/Antigravity <code>/v1beta/models</code> parity, response/SSE cleanup, and multi-auth session isolation advisor.</p>
   <div class="card">
     <h2>Active Runtime Counters</h2>
     <div class="grid">
