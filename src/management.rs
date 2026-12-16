@@ -69,7 +69,7 @@ pub fn handle_management(req: &ManagementRequest, rt: &PluginRuntime) -> Managem
 
     // Browser resource route (/v0/resource/plugins/<id>/status) is NOT management-authenticated:
     // never expose credential identifiers, emails, or proxy hosts here.
-    if path.contains("/v0/resource/plugins/") || path == RESOURCE_STATUS {
+    if path.starts_with("/v0/resource/plugins/") || path == RESOURCE_STATUS {
         if method != "GET" {
             return json_response(405, &json!({"error": "method not allowed"}));
         }
@@ -383,7 +383,7 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
     let mut matched_ua_keys: HashSet<String> = HashSet::new();
     let mut results = Vec::new();
     let mut updated_count = 0usize;
-    let mut proxies_modified = false;
+    let mut saved_antigravity_file = false;
 
     for (idx, entry) in matching_entries.iter().enumerate() {
         if entry.auth_index.is_empty() {
@@ -450,7 +450,6 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
         };
 
         let mut modified = false;
-        let mut entry_proxy_modified = false;
 
         // 1. User-Agent assignment (explicit override, clear via ""/"none"/"default", or opt-in default profiles)
         let explicit_ua = lookup_credential_override(&req.user_agents, entry, &file_name);
@@ -499,12 +498,10 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
             {
                 if obj.remove("proxy_url").is_some() {
                     modified = true;
-                    entry_proxy_modified = true;
                 }
             } else if trimmed != existing_proxy {
                 obj.insert("proxy_url".to_string(), Value::String(trimmed.to_string()));
                 modified = true;
-                entry_proxy_modified = true;
             }
         }
 
@@ -551,7 +548,14 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
         ) {
             Ok(_) => {
                 updated_count += 1;
-                proxies_modified |= entry_proxy_modified;
+                let prov = if !entry.provider.is_empty() {
+                    entry.provider.as_str()
+                } else {
+                    entry.auth_type.as_str()
+                };
+                if is_antigravity_provider(prov) {
+                    saved_antigravity_file = true;
+                }
                 results.push(json!({
                     "name": file_name,
                     "id": entry.id,
@@ -598,13 +602,13 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
         "results": results,
     });
     if !req.dry_run
-        && proxies_modified
+        && saved_antigravity_file
         && let Some(obj) = payload.as_object_mut()
     {
         obj.insert(
             "warning".to_string(),
             Value::String(
-                "Updated proxy_url on disk via host.auth.save. In CLIProxyAPI, in-memory Antigravity auth ProxyURL reloads when the auth file watcher picks up the change (or after reload/restart). Verify via GET /v0/management/agy-bridge/status."
+                "Saved Antigravity credential file on disk via host.auth.save. In CLIProxyAPI, in-memory Antigravity auth ProxyURL reloads when the auth file watcher picks up the change (or after reload/restart). Verify via GET /v0/management/agy-bridge/status."
                     .to_string(),
             ),
         );
@@ -711,7 +715,7 @@ pub fn is_valid_user_agent_setting(raw: &str) -> bool {
     if is_clear_user_agent_sentinel(trimmed) {
         return true;
     }
-    trimmed.len() <= 256 && !trimmed.chars().any(char::is_control)
+    trimmed.len() <= 256 && trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
 fn lookup_credential_override<'a>(

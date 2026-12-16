@@ -74,8 +74,9 @@ impl PluginConfig {
         if trimmed.is_empty() {
             return Ok(Self::default());
         }
-        let mut parsed: Self =
-            serde_yaml::from_str(trimmed).map_err(|e| format!("parse config_yaml: {e}"))?;
+        let mut parsed: Self = serde_yaml::from_str::<Option<Self>>(trimmed)
+            .map_err(|e| format!("parse config_yaml: {e}"))?
+            .unwrap_or_default();
         parsed.normalize();
         Ok(parsed)
     }

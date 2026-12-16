@@ -708,7 +708,13 @@ pub fn enrich_gemini_model_entry(obj: &mut Map<String, Value>, inject_thinking: 
             let needs_methods = obj
                 .get("supportedGenerationMethods")
                 .and_then(Value::as_array)
-                .map(|arr| arr.len() <= 1)
+                .map(|arr| {
+                    arr.is_empty()
+                        || (arr.len() == 1
+                            && arr[0]
+                                .as_str()
+                                .is_some_and(|m| m.eq_ignore_ascii_case("generateContent")))
+                })
                 .unwrap_or(true);
             if needs_methods {
                 obj.insert(
@@ -735,11 +741,15 @@ pub fn enrich_gemini_model_entry(obj: &mut Map<String, Value>, inject_thinking: 
 pub fn rewrite_model_list_response(
     req: &ResponseInterceptRequest,
     cfg: &PluginConfig,
+    tracked_agy_bridge: bool,
 ) -> Option<ResponseInterceptResponse> {
     if !req.source_format.eq_ignore_ascii_case("gemini") {
         return None;
     }
-    if cfg.only_agy_bridge_clients && !is_agy_bridge_request(req.request_headers.as_ref()) {
+    if cfg.only_agy_bridge_clients
+        && !tracked_agy_bridge
+        && !is_agy_bridge_request(req.request_headers.as_ref())
+    {
         return None;
     }
     if req.body.is_empty() {

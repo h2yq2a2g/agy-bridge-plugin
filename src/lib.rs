@@ -338,20 +338,22 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             let cfg = rt.config_snapshot();
             let kind = req.kind.trim().to_ascii_lowercase();
 
-            let maybe_resp = if kind == "model_list" {
-                catalog::rewrite_model_list_response(&req, &cfg)
-            } else if kind.is_empty() && looks_like_model_list(&req.body) {
-                // Fallback for older hosts that omit `Kind`: inspect leading JSON structure.
-                catalog::rewrite_model_list_response(&req, &cfg)
-            } else if kind.is_empty() || kind == "execution" {
-                // Avoid acquiring advisor lock unless only_agy_bridge_clients needs request_id lookup.
-                let tracked = if cfg.only_agy_bridge_clients
-                    && !is_agy_bridge_request(req.request_headers.as_ref())
-                {
-                    rt.with_advisor(|advisor| advisor.is_tracked_agy_bridge(&req.request_id))
-                } else {
-                    false
-                };
+            let is_model_list =
+                kind == "model_list" || (kind.is_empty() && looks_like_model_list(&req.body));
+            let is_execution = !is_model_list && (kind.is_empty() || kind == "execution");
+
+            let tracked = if (is_model_list || is_execution)
+                && cfg.only_agy_bridge_clients
+                && !is_agy_bridge_request(req.request_headers.as_ref())
+            {
+                rt.with_advisor(|advisor| advisor.is_tracked_agy_bridge(&req.request_id))
+            } else {
+                false
+            };
+
+            let maybe_resp = if is_model_list {
+                catalog::rewrite_model_list_response(&req, &cfg, tracked)
+            } else if is_execution {
                 parity::intercept_execution_response(&req, &cfg, tracked)
             } else {
                 None
@@ -834,6 +836,18 @@ mod tests {
         assert_eq!(
             redact_proxy_host("socks5://alice%3Asupersecretpw@10.0.0.1:1080"),
             "socks5://alice@10.0.0.1:1080"
+        );
+        assert_eq!(
+            redact_proxy_host("socks5://alice%253Asupersecretpw@10.0.0.1:1080"),
+            "socks5://alice@10.0.0.1:1080"
+        );
+        assert_eq!(
+            redact_proxy_host("socks5://alice%3Apw@proxy%3Asecret:1080"),
+            "<invalid-proxy-url>"
+        );
+        assert_eq!(
+            redact_proxy_host("http:\\\\alice:pw@10.0.0.1:8080"),
+            "<invalid-proxy-url>"
         );
         assert_eq!(
             redact_proxy_host("http://proxy.example.com:8080/path?token=leak"),

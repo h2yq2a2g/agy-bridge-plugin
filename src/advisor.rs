@@ -540,27 +540,28 @@ impl AdvisorState {
             };
 
         // 1. Strongly penalize credentials with recent upstream errors (429 / 403 / 5xx).
-        score -= (recent_failures as i64) * 5_000;
+        score = score.saturating_sub((recent_failures as i64).saturating_mul(5_000));
 
         // 2. Respect soft in-flight concurrency cap per credential.
         if in_flight >= cfg.max_in_flight_per_auth {
-            score -= 4_000 + ((in_flight - cfg.max_in_flight_per_auth) as i64) * 1_500;
+            let overflow = (in_flight - cfg.max_in_flight_per_auth) as i64;
+            score = score.saturating_sub(4_000_i64.saturating_add(overflow.saturating_mul(1_500)));
         } else {
-            score -= (in_flight as i64) * 900;
+            score = score.saturating_sub((in_flight as i64).saturating_mul(900));
         }
 
         // 3. Spread newly created sessions across distinct auths inside the spread window.
         if let Some(elapsed) = secs_since_bind {
             if elapsed < cfg.session_spread_window_sec {
-                let remaining = (cfg.session_spread_window_sec - elapsed) as i64;
-                score -= 2_000 + remaining * 10;
+                let remaining = (cfg.session_spread_window_sec - elapsed).min(86_400) as i64;
+                score = score.saturating_sub(2_000_i64.saturating_add(remaining.saturating_mul(10)));
             } else {
                 // Favor least-recently-bound credentials up to a modest bonus cap.
-                score += (elapsed.min(3_600) as i64) / 6;
+                score = score.saturating_add((elapsed.min(3_600) as i64) / 6);
             }
         } else {
             // Never bound yet in this process: strong preference to spread load.
-            score += 1_500;
+            score = score.saturating_add(1_500);
         }
 
         // 4. Isolation bonus for dedicated non-shared proxy + unique user_agent.
@@ -582,6 +583,10 @@ impl AdvisorState {
         score
     }
 
+    fn auth_stats_cap(&self) -> usize {
+        MAX_AUTH_STATS.max(self.isolation_cache.profiles_by_id.len().saturating_mul(2))
+    }
+
     fn prune_stale(&mut self, now: Instant) {
         let due_by_time = self
             .last_pruned_at
@@ -593,7 +598,8 @@ impl AdvisorState {
             .len()
             .max(self.selection_to_auth.len())
             .max(self.pending_outcomes.len());
-        let due_by_size = max_len >= watermark || self.auth_stats.len() > MAX_AUTH_STATS;
+        let stats_cap = self.auth_stats_cap();
+        let due_by_size = max_len >= watermark || self.auth_stats.len() > stats_cap.saturating_add(64);
         if !due_by_time && !due_by_size {
             return;
         }
@@ -631,8 +637,8 @@ impl AdvisorState {
             self.evict_oldest_pending_outcomes();
         }
 
-        if self.auth_stats.len() > MAX_AUTH_STATS {
-            self.prune_idle_auth_stats(now);
+        if self.auth_stats.len() > stats_cap {
+            self.prune_idle_auth_stats(now, stats_cap);
         }
 
         let after_max = self
@@ -642,11 +648,12 @@ impl AdvisorState {
             .max(self.pending_outcomes.len());
         self.prune_watermark = after_max
             .saturating_add(PRUNE_SIZE_THRESHOLD)
-            .min(MAX_ACTIVE_REQUESTS);
+            .min(MAX_ACTIVE_REQUESTS.saturating_add(1));
     }
 
     fn evict_oldest_active_requests(&mut self) {
-        let excess = self.active_requests.len().saturating_sub(MAX_ACTIVE_REQUESTS);
+        let target = MAX_ACTIVE_REQUESTS.saturating_sub(MAX_ACTIVE_REQUESTS / 8);
+        let excess = self.active_requests.len().saturating_sub(target);
         if excess == 0 {
             return;
         }
@@ -700,7 +707,7 @@ impl AdvisorState {
         }
     }
 
-    fn prune_idle_auth_stats(&mut self, now: Instant) {
+    fn prune_idle_auth_stats(&mut self, now: Instant, cap: usize) {
         let cached_ids = &self.isolation_cache.profiles_by_id;
         self.auth_stats.retain(|id, stats| {
             if stats.in_flight > 0 || cached_ids.contains_key(id) {
@@ -713,10 +720,10 @@ impl AdvisorState {
                 .last_bound_at
                 .is_some_and(|ts| now.saturating_duration_since(ts) < AUTH_STATS_IDLE_TTL)
         });
-        if self.auth_stats.len() <= MAX_AUTH_STATS {
+        if self.auth_stats.len() <= cap {
             return;
         }
-        let excess = self.auth_stats.len().saturating_sub(MAX_AUTH_STATS);
+        let excess = self.auth_stats.len().saturating_sub(cap);
         let mut removable: Vec<(String, Option<Instant>)> = self
             .auth_stats
             .iter()
@@ -983,17 +990,33 @@ fn parse_strict_proxy_url(raw: &str) -> Option<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('\\')
         || trimmed.contains('#')
         || trimmed.contains('?')
     {
         return None;
     }
-    let parsed = Url::parse(trimmed).ok()?;
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+    let has_exact_scheme_prefix = ["http://", "https://", "socks5://", "socks5h://"]
+        .iter()
+        .any(|prefix| {
+            trimmed
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+                && !trimmed.as_bytes().get(prefix.len()).is_some_and(|&b| b == b'/')
+        });
+    if !has_exact_scheme_prefix {
         return None;
     }
-    if parsed.host_str().is_none() || parsed.fragment().is_some() || parsed.query().is_some() {
+    let parsed = Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?;
+    // Reject opaque/malformed hosts carrying embedded credentials or percent-escapes (e.g. socks5 opaque host).
+    if host.is_empty() || host.contains('%') || host.contains('@') {
+        return None;
+    }
+    if !host.starts_with('[') && host.contains(':') {
+        return None;
+    }
+    if parsed.fragment().is_some() || parsed.query().is_some() {
         return None;
     }
     if !parsed.path().is_empty() && parsed.path() != "/" {
@@ -1018,8 +1041,15 @@ fn extract_clean_username(parsed: &Url) -> String {
     if raw_user.is_empty() {
         return String::new();
     }
-    let decoded = percent_decode_str(raw_user);
-    // Truncate before any `:` (including percent-encoded `%3A`) so embedded credentials never leak.
+    // Iteratively percent-decode (up to 3 passes) so double-encoded `%253A` cannot smuggle passwords.
+    let mut decoded = raw_user.to_string();
+    for _ in 0..3 {
+        let next = percent_decode_str(&decoded);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
     decoded
         .split(':')
         .next()
