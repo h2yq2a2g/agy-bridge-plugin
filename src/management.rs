@@ -1,18 +1,21 @@
 //! Management API & browser Resource routes for multi-auth isolation auditing and provisioning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::PluginRuntime;
 use crate::abi::{
     HeaderMap, HostAuthGetRequest, HostAuthGetResponse, HostAuthListResponse, HostAuthSaveRequest,
     HostAuthSaveResponse, METHOD_HOST_AUTH_GET, METHOD_HOST_AUTH_LIST, METHOD_HOST_AUTH_SAVE,
     ManagementRegistrationResponse, ManagementRequest, ManagementResponse, ManagementRoute,
     ResourceRoute, host_call_json,
 };
-use crate::advisor::{AdvisorState, is_antigravity_provider, redact_proxy_host};
-use crate::config::{PLUGIN_NAME, PLUGIN_VERSION, PluginConfig};
+use crate::advisor::{
+    fetch_live_isolation_profiles, is_antigravity_provider, redact_proxy_host,
+};
+use crate::config::{PLUGIN_NAME, PLUGIN_VERSION};
 
 const ROUTE_STATUS: &str = "/agy-bridge/status";
 const ROUTE_PROFILES_APPLY: &str = "/agy-bridge/profiles/apply";
@@ -56,12 +59,7 @@ pub fn register_management() -> ManagementRegistrationResponse {
     }
 }
 
-pub fn handle_management(
-    req: &ManagementRequest,
-    cfg: &PluginConfig,
-    advisor: &mut AdvisorState,
-    negotiated_schema: u32,
-) -> ManagementResponse {
+pub fn handle_management(req: &ManagementRequest, rt: &PluginRuntime) -> ManagementResponse {
     let method = req.method.trim().to_ascii_uppercase();
     let path = req.path.trim().trim_end_matches('/');
 
@@ -71,14 +69,14 @@ pub fn handle_management(
         if method != "GET" {
             return json_response(405, &json!({"error": "method not allowed"}));
         }
-        return render_public_resource_html(cfg, advisor, negotiated_schema);
+        return render_public_resource_html(rt);
     }
 
     if path.ends_with(ROUTE_STATUS) {
         if method != "GET" {
             return json_response(405, &json!({"error": "method not allowed"}));
         }
-        return handle_status(cfg, advisor, negotiated_schema);
+        return handle_status(rt);
     }
 
     if path.ends_with(ROUTE_RECOMMENDED_CONFIG) {
@@ -92,7 +90,7 @@ pub fn handle_management(
         if method != "POST" {
             return json_response(405, &json!({"error": "method not allowed"}));
         }
-        return handle_profiles_apply(&req.body, advisor);
+        return handle_profiles_apply(&req.body, rt);
     }
 
     json_response(
@@ -105,13 +103,62 @@ pub fn handle_management(
     )
 }
 
-fn handle_status(
-    cfg: &PluginConfig,
-    advisor: &mut AdvisorState,
-    negotiated_schema: u32,
-) -> ManagementResponse {
-    let profiles = advisor.refresh_isolation_profiles(true, cfg.require_per_auth_user_agent);
-    let now = std::time::Instant::now();
+#[derive(Default)]
+struct AuthStatSnapshot {
+    in_flight: usize,
+    bindings_applied: u64,
+    total_requests: u64,
+    recent_failures: usize,
+    last_failure_status: Option<i32>,
+}
+
+fn handle_status(rt: &PluginRuntime) -> ManagementResponse {
+    let cfg = rt.config_snapshot();
+    let negotiated_schema = rt.negotiated_schema();
+
+    // Perform host RPC I/O completely outside the advisor lock so high-concurrency
+    // SSE streams and request hooks are never stalled by management status polling.
+    let fresh_profiles = fetch_live_isolation_profiles(cfg.require_per_auth_user_agent).ok();
+
+    let (
+        profiles,
+        advice_calls,
+        advice_handled,
+        outcomes_applied,
+        outcomes_superseded,
+        outcomes_unbound,
+        stats_by_id,
+    ) = rt.with_advisor(|advisor| {
+        if let Some(fresh) = fresh_profiles {
+            advisor.store_isolation_profiles(fresh);
+        }
+        let profiles = advisor.cached_isolation_profiles();
+        let now = std::time::Instant::now();
+        let mut stats_by_id = HashMap::with_capacity(profiles.len());
+        for p in &profiles {
+            if let Some(s) = advisor.auth_stats.get_mut(&p.id) {
+                stats_by_id.insert(
+                    p.id.clone(),
+                    AuthStatSnapshot {
+                        in_flight: s.in_flight,
+                        bindings_applied: s.bindings_applied,
+                        total_requests: s.total_requests,
+                        recent_failures: s.recent_failure_count(now),
+                        last_failure_status: s.last_failure_status,
+                    },
+                );
+            }
+        }
+        (
+            profiles,
+            advisor.total_advice_calls,
+            advisor.total_advice_handled,
+            advisor.total_outcomes_applied,
+            advisor.total_outcomes_superseded,
+            advisor.total_outcomes_unbound,
+            stats_by_id,
+        )
+    });
 
     let mut isolated_count = 0usize;
     let mut missing_proxy_count = 0usize;
@@ -132,18 +179,7 @@ fn handle_status(
                     _ => {}
                 }
             }
-            let stats = advisor.auth_stats.get_mut(&p.id);
-            let (in_flight, bindings_applied, total_requests, recent_failures, last_failure_status) =
-                match stats {
-                    Some(s) => (
-                        s.in_flight,
-                        s.bindings_applied,
-                        s.total_requests,
-                        s.recent_failure_count(now),
-                        s.last_failure_status,
-                    ),
-                    None => (0, 0, 0, 0, None),
-                };
+            let stat = stats_by_id.get(&p.id);
             json!({
                 "id": p.id,
                 "auth_index": p.auth_index,
@@ -162,11 +198,11 @@ fn handle_status(
                 "user_agent_unique": p.user_agent_unique,
                 "isolation_status": p.isolation_status,
                 "runtime": {
-                    "in_flight": in_flight,
-                    "bindings_applied": bindings_applied,
-                    "total_requests": total_requests,
-                    "recent_failures": recent_failures,
-                    "last_failure_status": last_failure_status,
+                    "in_flight": stat.map_or(0, |s| s.in_flight),
+                    "bindings_applied": stat.map_or(0, |s| s.bindings_applied),
+                    "total_requests": stat.map_or(0, |s| s.total_requests),
+                    "recent_failures": stat.map_or(0, |s| s.recent_failures),
+                    "last_failure_status": stat.and_then(|s| s.last_failure_status),
                 }
             })
         })
@@ -210,13 +246,13 @@ fn handle_status(
                 "session_binding_advisor_active": effective_schema >= 14,
                 "session_binding_outcome_observer_active": effective_schema >= 15,
             },
-            "config": cfg,
+            "config": *cfg,
             "advisor": {
-                "advice_calls": advisor.total_advice_calls,
-                "advice_handled": advisor.total_advice_handled,
-                "outcomes_applied": advisor.total_outcomes_applied,
-                "outcomes_superseded": advisor.total_outcomes_superseded,
-                "outcomes_unbound": advisor.total_outcomes_unbound,
+                "advice_calls": advice_calls,
+                "advice_handled": advice_handled,
+                "outcomes_applied": outcomes_applied,
+                "outcomes_superseded": outcomes_superseded,
+                "outcomes_unbound": outcomes_unbound,
             },
             "summary": {
                 "total_credentials": profiles.len(),
@@ -242,7 +278,7 @@ struct ApplyProfilesRequest {
     user_agents: BTreeMap<String, String>,
 }
 
-fn handle_profiles_apply(body: &[u8], advisor: &mut AdvisorState) -> ManagementResponse {
+fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse {
     let req: ApplyProfilesRequest = if body.is_empty() {
         ApplyProfilesRequest::default()
     } else {
@@ -474,7 +510,7 @@ fn handle_profiles_apply(body: &[u8], advisor: &mut AdvisorState) -> ManagementR
     }
 
     if !req.dry_run && updated_count > 0 {
-        advisor.invalidate_isolation_cache();
+        rt.with_advisor(|advisor| advisor.invalidate_isolation_cache());
     }
 
     json_response(
@@ -501,11 +537,16 @@ fn handle_recommended_config() -> ManagementResponse {
     )
 }
 
-fn render_public_resource_html(
-    cfg: &PluginConfig,
-    advisor: &AdvisorState,
-    negotiated_schema: u32,
-) -> ManagementResponse {
+fn render_public_resource_html(rt: &PluginRuntime) -> ManagementResponse {
+    let cfg = rt.config_snapshot();
+    let negotiated_schema = rt.negotiated_schema();
+    let (advice_calls, advice_handled, applied) = rt.with_advisor(|advisor| {
+        (
+            advisor.total_advice_calls,
+            advisor.total_advice_handled,
+            advisor.total_outcomes_applied,
+        )
+    });
     let effective_schema = if negotiated_schema == 0 {
         crate::abi::SCHEMA_VERSION
     } else {
@@ -552,9 +593,6 @@ POST /v0/management/agy-bridge/profiles/apply</pre>
   </div>
 </body>
 </html>"#,
-        advice_calls = advisor.total_advice_calls,
-        advice_handled = advisor.total_advice_handled,
-        applied = advisor.total_outcomes_applied,
         thinking = if cfg.inject_thinking_metadata {
             "ON"
         } else {

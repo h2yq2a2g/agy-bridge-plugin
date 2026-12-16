@@ -19,6 +19,8 @@ const ACTIVE_REQUEST_TTL: Duration = Duration::from_secs(30 * 60);
 const FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const PENDING_RECOMMENDATION_TTL: Duration = Duration::from_secs(5 * 60);
 const ISOLATION_CACHE_TTL: Duration = Duration::from_secs(30);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
+const PRUNE_SIZE_THRESHOLD: usize = 256;
 
 #[derive(Debug, Clone)]
 struct ActiveRequest {
@@ -95,6 +97,7 @@ pub struct AdvisorState {
     pending_recommendations: HashMap<String, PendingRecommendation>,
     pub auth_stats: HashMap<String, AuthRuntimeStats>,
     isolation_cache: IsolationCache,
+    last_pruned_at: Option<Instant>,
     pub total_advice_calls: u64,
     pub total_advice_handled: u64,
     pub total_outcomes_applied: u64,
@@ -248,37 +251,16 @@ impl AdvisorState {
         self.isolation_cache.refreshed_at = None;
     }
 
-    pub fn refresh_isolation_profiles(
-        &mut self,
-        force: bool,
-        require_per_auth_ua: bool,
-    ) -> Vec<AuthIsolationProfile> {
+    pub fn needs_isolation_refresh(&self) -> bool {
         let now = Instant::now();
-        let cache_fresh = !force
-            && self
-                .isolation_cache
-                .refreshed_at
-                .map(|ts| now.saturating_duration_since(ts) < ISOLATION_CACHE_TTL)
-                .unwrap_or(false);
-        if cache_fresh {
-            return self.sorted_cached_profiles();
-        }
-
-        if let Ok(profiles) = fetch_live_isolation_profiles(require_per_auth_ua) {
-            self.isolation_cache.profiles_by_id.clear();
-            for p in profiles {
-                self.isolation_cache
-                    .profiles_by_id
-                    .insert(p.id.clone(), p);
-            }
-            self.isolation_cache.refreshed_at = Some(now);
-        }
-        self.sorted_cached_profiles()
+        !self
+            .isolation_cache
+            .refreshed_at
+            .map(|ts| now.saturating_duration_since(ts) < ISOLATION_CACHE_TTL)
+            .unwrap_or(false)
     }
 
-    /// Injects isolation profiles directly (for unit tests without a live CPA host).
-    #[cfg(test)]
-    pub fn set_isolation_profiles_for_test(&mut self, profiles: Vec<AuthIsolationProfile>) {
+    pub fn store_isolation_profiles(&mut self, profiles: Vec<AuthIsolationProfile>) {
         self.isolation_cache.profiles_by_id.clear();
         for p in profiles {
             self.isolation_cache
@@ -286,6 +268,16 @@ impl AdvisorState {
                 .insert(p.id.clone(), p);
         }
         self.isolation_cache.refreshed_at = Some(Instant::now());
+    }
+
+    pub fn cached_isolation_profiles(&self) -> Vec<AuthIsolationProfile> {
+        self.sorted_cached_profiles()
+    }
+
+    /// Injects isolation profiles directly (for unit tests without a live CPA host).
+    #[cfg(test)]
+    pub fn set_isolation_profiles_for_test(&mut self, profiles: Vec<AuthIsolationProfile>) {
+        self.store_isolation_profiles(profiles);
     }
 
     fn sorted_cached_profiles(&self) -> Vec<AuthIsolationProfile> {
@@ -315,10 +307,6 @@ impl AdvisorState {
             .collect();
         if agy_candidates.len() < 2 {
             return SchedulerPickResponse::default();
-        }
-
-        if cfg.prefer_isolated_proxy_auths {
-            let _ = self.refresh_isolation_profiles(false, cfg.require_per_auth_user_agent);
         }
 
         let now = Instant::now();
@@ -422,6 +410,16 @@ impl AdvisorState {
     }
 
     fn prune_stale(&mut self, now: Instant) {
+        let due_by_time = self
+            .last_pruned_at
+            .map(|ts| now.saturating_duration_since(ts) >= PRUNE_INTERVAL)
+            .unwrap_or(true);
+        let due_by_size = self.active_requests.len() >= PRUNE_SIZE_THRESHOLD
+            || self.pending_recommendations.len() >= PRUNE_SIZE_THRESHOLD;
+        if !due_by_time && !due_by_size {
+            return;
+        }
+        self.last_pruned_at = Some(now);
         self.active_requests
             .retain(|_, v| now.saturating_duration_since(v.started_at) < ACTIVE_REQUEST_TTL);
         self.pending_recommendations

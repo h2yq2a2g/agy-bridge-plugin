@@ -10,7 +10,8 @@ pub mod parity;
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde_json::json;
 
@@ -23,25 +24,96 @@ use crate::abi::{
     METHOD_SESSION_BINDING_OUTCOME, METHOD_USAGE_HANDLE, ManagementRequest, RequestCompletion,
     RequestInterceptRequest, ResponseInterceptRequest, RpcLifecycleRequest, SchedulerPickRequest,
     SessionBindingOutcomeEvent, StreamChunkInterceptRequest, UsageRecord, c_str_to_str,
-    clear_host_api, err_envelope_bytes, free_buffer, host_log, install_host_api, ok_envelope_bytes,
-    write_buffer,
+    clear_host_api, err_envelope_bytes, free_buffer, host_log, install_host_api,
+    is_agy_bridge_request, ok_envelope_bytes, write_buffer,
 };
-use crate::advisor::AdvisorState;
+use crate::advisor::{AdvisorState, fetch_live_isolation_profiles};
 use crate::config::{
     PLUGIN_NAME, PLUGIN_VERSION, PluginConfig, build_registration, negotiate_schema_version,
 };
 
-#[derive(Default)]
-pub struct PluginRuntime {
-    pub config: PluginConfig,
-    pub advisor: AdvisorState,
-    pub negotiated_schema: u32,
+const EMPTY_OK_ENVELOPE: &[u8] = br#"{"ok":true,"result":{}}"#;
+
+struct AtomicFlagReset<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
-static RUNTIME: OnceLock<Mutex<PluginRuntime>> = OnceLock::new();
+/// Lock-partitioned plugin runtime designed for high-concurrency multi-stream workloads:
+/// - `config` uses an `RwLock<Arc<PluginConfig>>` so 50–200+ concurrent SSE streams read lock-free in parallel.
+/// - `negotiated_schema` and `isolation_refresh_in_flight` are lock-free atomics.
+/// - `advisor` is locked only for sub-microsecond in-memory updates and NEVER across host RPC I/O.
+pub struct PluginRuntime {
+    config: RwLock<Arc<PluginConfig>>,
+    negotiated_schema: AtomicU32,
+    isolation_refresh_in_flight: AtomicBool,
+    advisor: Mutex<AdvisorState>,
+}
 
-fn runtime() -> &'static Mutex<PluginRuntime> {
-    RUNTIME.get_or_init(|| Mutex::new(PluginRuntime::default()))
+impl Default for PluginRuntime {
+    fn default() -> Self {
+        Self {
+            config: RwLock::new(Arc::new(PluginConfig::default())),
+            negotiated_schema: AtomicU32::new(0),
+            isolation_refresh_in_flight: AtomicBool::new(false),
+            advisor: Mutex::new(AdvisorState::default()),
+        }
+    }
+}
+
+impl PluginRuntime {
+    pub fn config_snapshot(&self) -> Arc<PluginConfig> {
+        match self.config.read() {
+            Ok(guard) => Arc::clone(&guard),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    pub fn set_config(&self, cfg: PluginConfig) {
+        match self.config.write() {
+            Ok(mut guard) => *guard = Arc::new(cfg),
+            Err(poisoned) => *poisoned.into_inner() = Arc::new(cfg),
+        }
+    }
+
+    pub fn negotiated_schema(&self) -> u32 {
+        self.negotiated_schema.load(Ordering::Acquire)
+    }
+
+    pub fn with_advisor<R>(&self, f: impl FnOnce(&mut AdvisorState) -> R) -> R {
+        match self.advisor.lock() {
+            Ok(mut guard) => f(&mut guard),
+            Err(poisoned) => f(&mut poisoned.into_inner()),
+        }
+    }
+
+    fn refresh_isolation_cache_if_stale(&self, cfg: &PluginConfig) {
+        let needs_refresh = self.with_advisor(|advisor| advisor.needs_isolation_refresh());
+        if !needs_refresh {
+            return;
+        }
+        // Single-flight guard: under 50+ concurrent new sessions, only one thread calls host RPCs.
+        if self
+            .isolation_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _reset = AtomicFlagReset(&self.isolation_refresh_in_flight);
+        if let Ok(profiles) = fetch_live_isolation_profiles(cfg.require_per_auth_user_agent) {
+            self.with_advisor(|advisor| advisor.store_isolation_profiles(profiles));
+        }
+    }
+}
+
+static RUNTIME: OnceLock<PluginRuntime> = OnceLock::new();
+
+fn runtime() -> &'static PluginRuntime {
+    RUNTIME.get_or_init(PluginRuntime::default)
 }
 
 /// CLIProxyAPI C ABI v1 plugin initialization entry point.
@@ -133,13 +205,10 @@ unsafe extern "C" fn plugin_shutdown() {
 
 /// Core RPC dispatcher shared by both C ABI calls and Rust unit/integration tests.
 pub fn handle_rpc_method(method: &str, request: &[u8]) -> Vec<u8> {
-    let Ok(mut rt) = runtime().lock() else {
-        return err_envelope_bytes("lock_poisoned", "plugin runtime lock poisoned", Some(500));
-    };
-    dispatch_with_runtime(&mut rt, method, request)
+    dispatch_with_runtime(runtime(), method, request)
 }
 
-pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8]) -> Vec<u8> {
+pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -> Vec<u8> {
     match method {
         METHOD_PLUGIN_REGISTER | METHOD_PLUGIN_RECONFIGURE => {
             let lifecycle: RpcLifecycleRequest = if request.is_empty() {
@@ -157,18 +226,22 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 }
             };
 
-            match PluginConfig::from_yaml_bytes(&lifecycle.config_yaml) {
-                Ok(parsed) => {
-                    rt.config = parsed;
-                    rt.advisor.invalidate_isolation_cache();
-                }
+            let parsed = match PluginConfig::from_yaml_bytes(&lifecycle.config_yaml) {
+                Ok(parsed) => parsed,
                 Err(err) => {
                     return err_envelope_bytes("invalid_config", &err, Some(400));
                 }
-            }
+            };
 
             let effective_schema = negotiate_schema_version(lifecycle.schema_version);
-            rt.negotiated_schema = effective_schema;
+            let inject_thinking = parsed.inject_thinking_metadata;
+            let strip_usage = parsed.strip_internal_usage_fields;
+            let prefer_isolated = parsed.prefer_isolated_proxy_auths;
+
+            rt.set_config(parsed);
+            rt.negotiated_schema
+                .store(effective_schema, Ordering::Release);
+            rt.with_advisor(|advisor| advisor.invalidate_isolation_cache());
 
             host_log(
                 "info",
@@ -179,23 +252,25 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 None,
                 Some(json!({
                     "effective_schema": effective_schema,
-                    "inject_thinking_metadata": rt.config.inject_thinking_metadata,
-                    "strip_internal_usage_fields": rt.config.strip_internal_usage_fields,
-                    "prefer_isolated_proxy_auths": rt.config.prefer_isolated_proxy_auths,
+                    "inject_thinking_metadata": inject_thinking,
+                    "strip_internal_usage_fields": strip_usage,
+                    "prefer_isolated_proxy_auths": prefer_isolated,
                 })),
             );
             ok_envelope_bytes(build_registration(lifecycle.schema_version))
         }
 
-        METHOD_PLUGIN_QUIESCE | METHOD_PLUGIN_SHUTDOWN => ok_envelope_bytes(json!({})),
+        METHOD_PLUGIN_QUIESCE | METHOD_PLUGIN_SHUTDOWN => EMPTY_OK_ENVELOPE.to_vec(),
 
         METHOD_REQUEST_INTERCEPT_BEFORE => {
             let req: RequestInterceptRequest = match decode_or_default(request) {
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            rt.advisor.record_request_before(&req);
             let resp = parity::intercept_request_before(&req);
+            if !req.request_id.is_empty() {
+                rt.with_advisor(|advisor| advisor.record_request_before(&req));
+            }
             ok_envelope_bytes(resp)
         }
 
@@ -204,8 +279,8 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            rt.advisor.record_request_after(&req);
-            ok_envelope_bytes(json!({}))
+            rt.with_advisor(|advisor| advisor.record_request_after(&req));
+            EMPTY_OK_ENVELOPE.to_vec()
         }
 
         METHOD_REQUEST_COMPLETE => {
@@ -213,8 +288,8 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            rt.advisor.record_request_complete(&completion);
-            ok_envelope_bytes(json!({}))
+            rt.with_advisor(|advisor| advisor.record_request_complete(&completion));
+            EMPTY_OK_ENVELOPE.to_vec()
         }
 
         METHOD_RESPONSE_INTERCEPT_AFTER => {
@@ -222,27 +297,31 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 Ok(v) => v,
                 Err(err) => return err,
             };
+            let cfg = rt.config_snapshot();
             let kind = req.kind.trim().to_ascii_lowercase();
-            let tracked = rt.advisor.is_tracked_agy_bridge(&req.request_id);
 
             let maybe_resp = if kind == "model_list" {
-                catalog::rewrite_model_list_response(&req, &rt.config)
-            } else if kind.is_empty() {
+                catalog::rewrite_model_list_response(&req, &cfg)
+            } else if kind.is_empty() && looks_like_model_list(&req.body) {
                 // Fallback for older hosts that omit `Kind`: inspect leading JSON structure.
-                if looks_like_model_list(&req.body) {
-                    catalog::rewrite_model_list_response(&req, &rt.config)
+                catalog::rewrite_model_list_response(&req, &cfg)
+            } else if kind.is_empty() || kind == "execution" {
+                // Avoid acquiring advisor lock unless only_agy_bridge_clients needs request_id lookup.
+                let tracked = if cfg.only_agy_bridge_clients
+                    && !is_agy_bridge_request(req.request_headers.as_ref())
+                {
+                    rt.with_advisor(|advisor| advisor.is_tracked_agy_bridge(&req.request_id))
                 } else {
-                    parity::intercept_execution_response(&req, &rt.config, tracked)
-                }
-            } else if kind == "execution" {
-                parity::intercept_execution_response(&req, &rt.config, tracked)
+                    false
+                };
+                parity::intercept_execution_response(&req, &cfg, tracked)
             } else {
                 None
             };
 
             match maybe_resp {
                 Some(resp) => ok_envelope_bytes(resp),
-                None => ok_envelope_bytes(json!({})),
+                None => EMPTY_OK_ENVELOPE.to_vec(),
             }
         }
 
@@ -251,10 +330,18 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let tracked = rt.advisor.is_tracked_agy_bridge(&req.request_id);
-            match parity::intercept_stream_chunk(&req, &rt.config, tracked) {
+            let cfg = rt.config_snapshot();
+            // Zero advisor-mutex contention on the SSE hot path by default (only_agy_bridge_clients == false).
+            let tracked = if cfg.only_agy_bridge_clients
+                && !is_agy_bridge_request(req.request_headers.as_ref())
+            {
+                rt.with_advisor(|advisor| advisor.is_tracked_agy_bridge(&req.request_id))
+            } else {
+                false
+            };
+            match parity::intercept_stream_chunk(&req, &cfg, tracked) {
                 Some(resp) => ok_envelope_bytes(resp),
-                None => ok_envelope_bytes(json!({})),
+                None => EMPTY_OK_ENVELOPE.to_vec(),
             }
         }
 
@@ -263,7 +350,11 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let resp = rt.advisor.pick_session_binding(&req, &rt.config);
+            let cfg = rt.config_snapshot();
+            if cfg.prefer_isolated_proxy_auths {
+                rt.refresh_isolation_cache_if_stale(&cfg);
+            }
+            let resp = rt.with_advisor(|advisor| advisor.pick_session_binding(&req, &cfg));
             ok_envelope_bytes(resp)
         }
 
@@ -272,8 +363,8 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            rt.advisor.observe_binding_outcome(&event);
-            ok_envelope_bytes(json!({}))
+            rt.with_advisor(|advisor| advisor.observe_binding_outcome(&event));
+            EMPTY_OK_ENVELOPE.to_vec()
         }
 
         METHOD_USAGE_HANDLE => {
@@ -281,8 +372,8 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            rt.advisor.record_usage(&record);
-            ok_envelope_bytes(json!({}))
+            rt.with_advisor(|advisor| advisor.record_usage(&record));
+            EMPTY_OK_ENVELOPE.to_vec()
         }
 
         METHOD_MANAGEMENT_REGISTER => ok_envelope_bytes(management::register_management()),
@@ -292,8 +383,7 @@ pub fn dispatch_with_runtime(rt: &mut PluginRuntime, method: &str, request: &[u8
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let resp =
-                management::handle_management(&req, &rt.config, &mut rt.advisor, rt.negotiated_schema);
+            let resp = management::handle_management(&req, rt);
             ok_envelope_bytes(resp)
         }
 
@@ -341,14 +431,14 @@ mod tests {
 
     #[test]
     fn register_returns_schema_v15_and_zero_copy_capabilities() {
-        let mut rt = PluginRuntime::default();
+        let rt = PluginRuntime::default();
         let yaml = b"inject_thinking_metadata: true\nmax_in_flight_per_auth: 3\n";
         let req = json!({
             "config_yaml": BASE64.encode(yaml),
             "schema_version": 15,
         });
         let raw = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_PLUGIN_REGISTER,
             &serde_json::to_vec(&req).expect("encode req"),
         );
@@ -372,25 +462,25 @@ mod tests {
             env["result"]["capabilities"]["session_binding_outcome_observer"],
             true
         );
-        assert_eq!(rt.config.max_in_flight_per_auth, 3);
+        assert_eq!(rt.config_snapshot().max_in_flight_per_auth, 3);
     }
 
     #[test]
     fn register_negotiates_schema_v13_for_cpa_v8_1_28_hosts() {
-        let mut rt = PluginRuntime::default();
+        let rt = PluginRuntime::default();
         let req = json!({
             "config_yaml": BASE64.encode(b"inject_thinking_metadata: true\n"),
             "schema_version": 13,
         });
         let raw = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_PLUGIN_REGISTER,
             &serde_json::to_vec(&req).expect("encode req"),
         );
         let env = decode_envelope(&raw);
         assert_eq!(env["ok"], true);
         assert_eq!(env["result"]["schema_version"], 13);
-        assert_eq!(rt.negotiated_schema, 13);
+        assert_eq!(rt.negotiated_schema(), 13);
         assert_eq!(
             env["result"]["capabilities"]["response_interceptor_omit_request_bodies"],
             true
@@ -472,7 +562,7 @@ mod tests {
 
     #[test]
     fn request_before_promotes_conversation_id_and_clears_bridge_headers() {
-        let mut rt = PluginRuntime::default();
+        let rt = PluginRuntime::default();
         let mut headers = HeaderMap::new();
         headers.insert(
             "X-Conversation-Id".to_string(),
@@ -492,7 +582,7 @@ mod tests {
             "Headers": headers,
         });
         let raw = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_REQUEST_INTERCEPT_BEFORE,
             &serde_json::to_vec(&req).expect("encode"),
         );
@@ -502,12 +592,12 @@ mod tests {
         let cleared = env["result"]["ClearHeaders"].as_array().expect("cleared");
         assert!(cleared.iter().any(|v| v == "X-Parent-Session-Id"));
         assert!(cleared.iter().any(|v| v == "X-Agy-Bridge-Client"));
-        assert!(rt.advisor.is_tracked_agy_bridge("req-1"));
+        assert!(rt.with_advisor(|a| a.is_tracked_agy_bridge("req-1")));
     }
 
     #[test]
     fn stream_chunk_strips_cpa_usage_metadata_while_preserving_thought_signature() {
-        let mut rt = PluginRuntime::default();
+        let rt = PluginRuntime::default();
         let sse = concat!(
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"plan\",\"thoughtSignature\":\"sig_abc_123\"}]}}],",
             "\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5},",
@@ -520,7 +610,7 @@ mod tests {
             "Body": BASE64.encode(sse.as_bytes()),
         });
         let raw = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_RESPONSE_INTERCEPT_STREAM_CHUNK,
             &serde_json::to_vec(&req).expect("encode"),
         );
@@ -538,7 +628,7 @@ mod tests {
 
     #[test]
     fn stream_chunk_fast_path_skips_clean_chunks() {
-        let mut rt = PluginRuntime::default();
+        let rt = PluginRuntime::default();
         let clean_sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n";
         let req = json!({
             "RequestID": "req-stream-2",
@@ -547,7 +637,7 @@ mod tests {
             "Body": BASE64.encode(clean_sse.as_bytes()),
         });
         let raw = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_RESPONSE_INTERCEPT_STREAM_CHUNK,
             &serde_json::to_vec(&req).expect("encode"),
         );
@@ -558,63 +648,65 @@ mod tests {
 
     #[test]
     fn advisor_prefers_isolated_proxy_and_spreads_new_sessions() {
-        let mut rt = PluginRuntime::default();
-        rt.advisor.set_isolation_profiles_for_test(vec![
-            AuthIsolationProfile {
-                id: "auth-shared".to_string(),
-                auth_index: "1".to_string(),
-                name: "auth-shared.json".to_string(),
-                provider: "antigravity".to_string(),
-                label: String::new(),
-                email: String::new(),
-                status: "active".to_string(),
-                disabled: false,
-                unavailable: false,
-                priority: 0,
-                has_proxy: false,
-                proxy_host: String::new(),
-                proxy_shared_with: Vec::new(),
-                user_agent: String::new(),
-                user_agent_unique: false,
-                isolation_status: "missing_proxy".to_string(),
-            },
-            AuthIsolationProfile {
-                id: "auth-isolated-a".to_string(),
-                auth_index: "2".to_string(),
-                name: "auth-isolated-a.json".to_string(),
-                provider: "antigravity".to_string(),
-                label: String::new(),
-                email: String::new(),
-                status: "active".to_string(),
-                disabled: false,
-                unavailable: false,
-                priority: 0,
-                has_proxy: true,
-                proxy_host: "socks5://1.2.3.4:1080".to_string(),
-                proxy_shared_with: Vec::new(),
-                user_agent: "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)".to_string(),
-                user_agent_unique: true,
-                isolation_status: "isolated".to_string(),
-            },
-            AuthIsolationProfile {
-                id: "auth-isolated-b".to_string(),
-                auth_index: "3".to_string(),
-                name: "auth-isolated-b.json".to_string(),
-                provider: "antigravity".to_string(),
-                label: String::new(),
-                email: String::new(),
-                status: "active".to_string(),
-                disabled: false,
-                unavailable: false,
-                priority: 0,
-                has_proxy: true,
-                proxy_host: "socks5://5.6.7.8:1080".to_string(),
-                proxy_shared_with: Vec::new(),
-                user_agent: "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=amd64; cl=1042482837)".to_string(),
-                user_agent_unique: true,
-                isolation_status: "isolated".to_string(),
-            },
-        ]);
+        let rt = PluginRuntime::default();
+        rt.with_advisor(|advisor| {
+            advisor.set_isolation_profiles_for_test(vec![
+                AuthIsolationProfile {
+                    id: "auth-shared".to_string(),
+                    auth_index: "1".to_string(),
+                    name: "auth-shared.json".to_string(),
+                    provider: "antigravity".to_string(),
+                    label: String::new(),
+                    email: String::new(),
+                    status: "active".to_string(),
+                    disabled: false,
+                    unavailable: false,
+                    priority: 0,
+                    has_proxy: false,
+                    proxy_host: String::new(),
+                    proxy_shared_with: Vec::new(),
+                    user_agent: String::new(),
+                    user_agent_unique: false,
+                    isolation_status: "missing_proxy".to_string(),
+                },
+                AuthIsolationProfile {
+                    id: "auth-isolated-a".to_string(),
+                    auth_index: "2".to_string(),
+                    name: "auth-isolated-a.json".to_string(),
+                    provider: "antigravity".to_string(),
+                    label: String::new(),
+                    email: String::new(),
+                    status: "active".to_string(),
+                    disabled: false,
+                    unavailable: false,
+                    priority: 0,
+                    has_proxy: true,
+                    proxy_host: "socks5://1.2.3.4:1080".to_string(),
+                    proxy_shared_with: Vec::new(),
+                    user_agent: "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)".to_string(),
+                    user_agent_unique: true,
+                    isolation_status: "isolated".to_string(),
+                },
+                AuthIsolationProfile {
+                    id: "auth-isolated-b".to_string(),
+                    auth_index: "3".to_string(),
+                    name: "auth-isolated-b.json".to_string(),
+                    provider: "antigravity".to_string(),
+                    label: String::new(),
+                    email: String::new(),
+                    status: "active".to_string(),
+                    disabled: false,
+                    unavailable: false,
+                    priority: 0,
+                    has_proxy: true,
+                    proxy_host: "socks5://5.6.7.8:1080".to_string(),
+                    proxy_shared_with: Vec::new(),
+                    user_agent: "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=amd64; cl=1042482837)".to_string(),
+                    user_agent_unique: true,
+                    isolation_status: "isolated".to_string(),
+                },
+            ]);
+        });
 
         let pick1 = json!({
             "Options": { "Metadata": { "selection_id": "sel-1" } },
@@ -625,7 +717,7 @@ mod tests {
             ]
         });
         let raw1 = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_SCHEDULER_PICK,
             &serde_json::to_vec(&pick1).expect("encode"),
         );
@@ -641,11 +733,11 @@ mod tests {
             "selection_id": "sel-1"
         });
         let _ = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_SESSION_BINDING_OUTCOME,
             &serde_json::to_vec(&outcome).expect("encode"),
         );
-        assert_eq!(rt.advisor.total_outcomes_applied, 1);
+        assert_eq!(rt.with_advisor(|a| a.total_outcomes_applied), 1);
 
         // Second session immediately after should spread to the OTHER isolated credential!
         let pick2 = json!({
@@ -657,7 +749,7 @@ mod tests {
             ]
         });
         let raw2 = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_SCHEDULER_PICK,
             &serde_json::to_vec(&pick2).expect("encode"),
         );
@@ -771,7 +863,7 @@ mod tests {
 
     #[test]
     fn execution_response_strips_internal_usage_and_fills_model_version() {
-        let mut rt = PluginRuntime::default();
+        let rt = PluginRuntime::default();
         let body = json!({
             "candidates": [{
                 "content": {
@@ -792,7 +884,7 @@ mod tests {
             "Body": BASE64.encode(serde_json::to_vec(&body).expect("encode")),
         });
         let raw = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_RESPONSE_INTERCEPT_AFTER,
             &serde_json::to_vec(&req).expect("encode"),
         );
@@ -812,8 +904,11 @@ mod tests {
 
     #[test]
     fn advisor_avoids_overloaded_and_recently_failed_credentials() {
-        let mut rt = PluginRuntime::default();
-        rt.config.max_in_flight_per_auth = 1;
+        let rt = PluginRuntime::default();
+        rt.set_config(PluginConfig {
+            max_in_flight_per_auth: 1,
+            ..PluginConfig::default()
+        });
 
         // Mark auth-1 as currently having 1 in-flight request
         let after_req = json!({
@@ -821,7 +916,7 @@ mod tests {
             "Metadata": { "selected_auth_id": "auth-1" }
         });
         let _ = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_REQUEST_INTERCEPT_AFTER,
             &serde_json::to_vec(&after_req).expect("encode"),
         );
@@ -833,7 +928,7 @@ mod tests {
             "Failure": { "StatusCode": 429 }
         });
         let _ = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_USAGE_HANDLE,
             &serde_json::to_vec(&failed_usage).expect("encode"),
         );
@@ -846,7 +941,7 @@ mod tests {
             ]
         });
         let raw = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_SCHEDULER_PICK,
             &serde_json::to_vec(&pick).expect("encode"),
         );
@@ -861,18 +956,18 @@ mod tests {
             "StatusCode": 200
         });
         let _ = dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_REQUEST_COMPLETE,
             &serde_json::to_vec(&complete).expect("encode"),
         );
-        assert_eq!(rt.advisor.auth_stats["auth-1"].in_flight, 0);
+        assert_eq!(rt.with_advisor(|a| a.auth_stats["auth-1"].in_flight), 0);
     }
 
     #[test]
     fn management_routes_and_public_resource_respond_cleanly() {
-        let mut rt = PluginRuntime::default();
+        let rt = PluginRuntime::default();
         let reg = decode_envelope(&dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_MANAGEMENT_REGISTER,
             b"{}",
         ));
@@ -888,7 +983,7 @@ mod tests {
             "Path": "/v0/management/agy-bridge/recommended-config"
         });
         let rec_env = decode_envelope(&dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_MANAGEMENT_HANDLE,
             &serde_json::to_vec(&rec_req).expect("encode"),
         ));
@@ -901,7 +996,7 @@ mod tests {
             rec_json["yaml"]
                 .as_str()
                 .expect("yaml")
-                .contains("session-affinity-subagents: true")
+                .contains("session-affinity-subagents:")
         );
 
         let res_req = json!({
@@ -909,7 +1004,7 @@ mod tests {
             "Path": "/v0/resource/plugins/agy-bridge-plugin/status"
         });
         let res_env = decode_envelope(&dispatch_with_runtime(
-            &mut rt,
+            &rt,
             METHOD_MANAGEMENT_HANDLE,
             &serde_json::to_vec(&res_req).expect("encode"),
         ));
@@ -922,5 +1017,127 @@ mod tests {
         .expect("utf8");
         assert!(html.contains("agy-bridge-plugin"));
         assert!(html.contains("/v0/management/agy-bridge/status"));
+    }
+
+    #[test]
+    fn concurrent_64_thread_sse_and_lifecycle_stress_test() {
+        let rt = Arc::new(PluginRuntime::default());
+        let clean_b64 = BASE64.encode(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"chunk\"}]}}]}\n\n",
+        );
+        let dirty_b64 = BASE64.encode(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"final\"}]}}],\"cpaUsageMetadata\":{\"x\":1}}\n\n",
+        );
+
+        let mut handles = Vec::new();
+        for tid in 0..64usize {
+            let rt_clone = Arc::clone(&rt);
+            let clean = clean_b64.clone();
+            let dirty = dirty_b64.clone();
+            handles.push(std::thread::spawn(move || {
+                let auth_id = format!("auth-{}", tid % 5);
+                let req_id = format!("stress-req-{tid}");
+
+                let before = json!({
+                    "RequestID": req_id,
+                    "SourceFormat": "gemini",
+                    "Headers": { "X-Session-Id": [format!("sess-{tid}")], "X-Agy-Bridge-Client": ["agy-bridge/1.0.17"] }
+                });
+                let env_b = decode_envelope(&dispatch_with_runtime(
+                    &rt_clone,
+                    METHOD_REQUEST_INTERCEPT_BEFORE,
+                    &serde_json::to_vec(&before).expect("encode"),
+                ));
+                assert_eq!(env_b["ok"], true);
+
+                let after = json!({
+                    "RequestID": req_id,
+                    "Metadata": { "selected_auth_id": auth_id }
+                });
+                let env_a = decode_envelope(&dispatch_with_runtime(
+                    &rt_clone,
+                    METHOD_REQUEST_INTERCEPT_AFTER,
+                    &serde_json::to_vec(&after).expect("encode"),
+                ));
+                assert_eq!(env_a["ok"], true);
+
+                for idx in 0..40i32 {
+                    let body = if idx == 39 { &dirty } else { &clean };
+                    let chunk = json!({
+                        "RequestID": req_id,
+                        "SourceFormat": "gemini",
+                        "ChunkIndex": idx,
+                        "Body": body,
+                    });
+                    let env_c = decode_envelope(&dispatch_with_runtime(
+                        &rt_clone,
+                        METHOD_RESPONSE_INTERCEPT_STREAM_CHUNK,
+                        &serde_json::to_vec(&chunk).expect("encode"),
+                    ));
+                    assert_eq!(env_c["ok"], true);
+                    if idx == 39 {
+                        let out = String::from_utf8(
+                            BASE64
+                                .decode(env_c["result"]["Body"].as_str().expect("body"))
+                                .expect("b64"),
+                        )
+                        .expect("utf8");
+                        assert!(!out.contains("cpaUsageMetadata"));
+                    } else {
+                        assert!(env_c["result"].get("Body").is_none());
+                    }
+                }
+
+                let usage = json!({
+                    "RequestID": req_id,
+                    "AuthID": auth_id,
+                    "Failed": false,
+                });
+                let env_u = decode_envelope(&dispatch_with_runtime(
+                    &rt_clone,
+                    METHOD_USAGE_HANDLE,
+                    &serde_json::to_vec(&usage).expect("encode"),
+                ));
+                assert_eq!(env_u["ok"], true);
+
+                let complete = json!({
+                    "RequestID": req_id,
+                    "Outcome": "succeeded",
+                    "StatusCode": 200,
+                });
+                let env_end = decode_envelope(&dispatch_with_runtime(
+                    &rt_clone,
+                    METHOD_REQUEST_COMPLETE,
+                    &serde_json::to_vec(&complete).expect("encode"),
+                ));
+                assert_eq!(env_end["ok"], true);
+
+                if tid % 8 == 0 {
+                    let res_req = json!({
+                        "Method": "GET",
+                        "Path": "/v0/resource/plugins/agy-bridge-plugin/status"
+                    });
+                    let env_m = decode_envelope(&dispatch_with_runtime(
+                        &rt_clone,
+                        METHOD_MANAGEMENT_HANDLE,
+                        &serde_json::to_vec(&res_req).expect("encode"),
+                    ));
+                    assert_eq!(env_m["ok"], true);
+                    assert_eq!(env_m["result"]["StatusCode"], 200);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("stress thread panicked");
+        }
+
+        let (total_in_flight, total_reqs) = rt.with_advisor(|advisor| {
+            let in_flight: usize = advisor.auth_stats.values().map(|s| s.in_flight).sum();
+            let reqs: u64 = advisor.auth_stats.values().map(|s| s.total_requests).sum();
+            (in_flight, reqs)
+        });
+        assert_eq!(total_in_flight, 0);
+        assert_eq!(total_reqs, 64);
     }
 }

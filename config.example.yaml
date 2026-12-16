@@ -1,13 +1,13 @@
 # Recommended CLIProxyAPI (v8.1.28+) configuration for agy-bridge + agy-bridge-plugin.
 # Merge these sections into your CPA config.yaml.
 
-# 1. Native v8 session pinning & subagent isolation
-#    Keeps each Antigravity conversation and its subagents pinned to one credential/proxy.
+# 1. Native v8 session pinning
+#    Set session-affinity-subagents: false when running many parallel subagents/streams so child tasks spread across accounts.
 routing:
   strategy: round-robin
   session-affinity: true
   session-affinity-ttl: "90m"
-  session-affinity-subagents: true
+  session-affinity-subagents: false
   session-affinity-rebind-on: "quota"
 
 # 2. Native Antigravity Hub client parity & safe OAuth refresh behavior
