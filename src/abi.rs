@@ -86,30 +86,34 @@ static HOST_API: RwLock<Option<StoredHostApi>> = RwLock::new(None);
 
 /// Stores the host callback table provided during `cliproxy_plugin_init`.
 ///
+/// Returns `Err` if a non-null host table declares an unsupported `abi_version`.
+///
 /// # Safety
 /// The caller must pass either a null pointer or a valid `CliproxyHostApi` pointer
 /// whose `host_ctx` and function pointers remain valid until shutdown.
-pub unsafe fn install_host_api(host: *const CliproxyHostApi) {
+pub unsafe fn install_host_api(host: *const CliproxyHostApi) -> Result<(), &'static str> {
     let stored = if host.is_null() {
         None
     } else {
         // SAFETY: Checked non-null above and guaranteed readable by CPA host during init.
         let api = unsafe { &*host };
+        if api.abi_version != ABI_VERSION {
+            return Err("unsupported host ABI version");
+        }
         api.call.map(|call| StoredHostApi {
             host_ctx: api.host_ctx as usize,
             call,
             free_buffer: api.free_buffer,
         })
     };
-    if let Ok(mut guard) = HOST_API.write() {
-        *guard = stored;
-    }
+    let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
+    *guard = stored;
+    Ok(())
 }
 
 pub fn clear_host_api() {
-    if let Ok(mut guard) = HOST_API.write() {
-        *guard = None;
-    }
+    let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
 }
 
 /// Allocates a buffer owned across the C ABI boundary and writes its pointer + length to `out`.
@@ -153,14 +157,31 @@ pub unsafe fn free_buffer(ptr: *mut c_void, len: usize) {
     }
 }
 
+struct HostBufferGuard {
+    ptr: *mut u8,
+    len: usize,
+    free_fn: Option<HostFreeFn>,
+}
+
+impl Drop for HostBufferGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null()
+            && let Some(free_fn) = self.free_fn
+        {
+            // SAFETY: Matches buffer allocated by `api.call`.
+            unsafe {
+                free_fn(self.ptr as *mut c_void, self.len);
+            }
+        }
+    }
+}
+
 /// Invokes a CPA host callback RPC method (e.g., `host.auth.list`, `host.log`).
 pub fn host_call_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     method: &str,
     request: &Req,
 ) -> Result<Resp, String> {
-    let api = HOST_API
-        .read()
-        .map_err(|_| "host api lock poisoned".to_string())?
+    let api = (*HOST_API.read().unwrap_or_else(|e| e.into_inner()))
         .ok_or_else(|| "host callback api unavailable".to_string())?;
 
     let c_method = CString::new(method).map_err(|_| "invalid host method name".to_string())?;
@@ -186,22 +207,21 @@ pub fn host_call_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         )
     };
 
-    let raw_bytes = if !out.ptr.is_null() && out.len > 0 {
+    let buf_guard = HostBufferGuard {
+        ptr: out.ptr,
+        len: out.len,
+        free_fn: api.free_buffer,
+    };
+
+    let raw_bytes = if !buf_guard.ptr.is_null() && buf_guard.len > 0 {
         // SAFETY: Host populated `out.ptr` with `out.len` valid bytes.
-        let slice = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
+        let slice = unsafe { std::slice::from_raw_parts(buf_guard.ptr, buf_guard.len) };
         slice.to_vec()
     } else {
         Vec::new()
     };
 
-    if !out.ptr.is_null()
-        && let Some(free_fn) = api.free_buffer
-    {
-        // SAFETY: Matches buffer allocated by `api.call`.
-        unsafe {
-            free_fn(out.ptr as *mut c_void, out.len);
-        }
-    }
+    drop(buf_guard);
 
     if raw_bytes.is_empty() {
         return Err(format!("host call {method} returned empty response (rc={rc})"));

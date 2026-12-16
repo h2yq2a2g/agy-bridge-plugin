@@ -1,6 +1,6 @@
 //! Management API & browser Resource routes for multi-auth isolation auditing and provisioning.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use crate::abi::{
     ManagementRegistrationResponse, ManagementRequest, ManagementResponse, ManagementRoute,
     ResourceRoute, host_call_json,
 };
+pub use crate::advisor::is_valid_proxy_setting;
 use crate::advisor::{
     fetch_live_isolation_profiles, is_antigravity_provider, redact_proxy_host,
 };
@@ -22,14 +23,17 @@ const ROUTE_PROFILES_APPLY: &str = "/agy-bridge/profiles/apply";
 const ROUTE_RECOMMENDED_CONFIG: &str = "/agy-bridge/recommended-config";
 const RESOURCE_STATUS: &str = "/status";
 
-/// Official Antigravity Hub client User-Agent profiles using verified CPA v8.1.28+ `(version, cl)` floor (`2.40.0`).
+/// Official Antigravity Hub client User-Agent profiles (only applied when opt-in
+/// `assign_default_user_agents: true` is passed to `profiles/apply`).
+/// Leaving `user_agent` unset in auth files delegates to CPA's native
+/// `oauth.providers.antigravity.user-agent-platform` auto-updater.
 pub const MACHINE_USER_AGENT_PROFILES: &[&str] = &[
-    "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=amd64; cl=1042482837)",
-    "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)",
-    "antigravity/hub/2.40.0 (aidev_client; os_type=linux; arch=amd64; cl=1042482837)",
-    "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=amd64; cl=1042482837)",
-    "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=arm64; cl=1042482837)",
-    "antigravity/hub/2.40.0 (aidev_client; os_type=linux; arch=arm64; cl=1042482837)",
+    "antigravity/hub/2.41.1 (aidev_client; os_type=windows; arch=amd64; cl=1044616450)",
+    "antigravity/hub/2.41.1 (aidev_client; os_type=darwin; arch=arm64; cl=1044616450)",
+    "antigravity/hub/2.41.1 (aidev_client; os_type=linux; arch=amd64; cl=1044616450)",
+    "antigravity/hub/2.41.1 (aidev_client; os_type=darwin; arch=amd64; cl=1044616450)",
+    "antigravity/hub/2.41.1 (aidev_client; os_type=windows; arch=arm64; cl=1044616450)",
+    "antigravity/hub/2.41.1 (aidev_client; os_type=linux; arch=arm64; cl=1044616450)",
 ];
 
 pub fn register_management() -> ManagementRegistrationResponse {
@@ -107,6 +111,8 @@ pub fn handle_management(req: &ManagementRequest, rt: &PluginRuntime) -> Managem
 struct AuthStatSnapshot {
     in_flight: usize,
     bindings_applied: u64,
+    bindings_superseded: u64,
+    bindings_unbound: u64,
     total_requests: u64,
     recent_failures: usize,
     last_failure_status: Option<i32>,
@@ -115,6 +121,7 @@ struct AuthStatSnapshot {
 fn handle_status(rt: &PluginRuntime) -> ManagementResponse {
     let cfg = rt.config_snapshot();
     let negotiated_schema = rt.negotiated_schema();
+    let start_gen = rt.with_advisor(|advisor| advisor.isolation_cache_generation());
 
     // Perform host RPC I/O completely outside the advisor lock so high-concurrency
     // SSE streams and request hooks are never stalled by management status polling.
@@ -129,21 +136,32 @@ fn handle_status(rt: &PluginRuntime) -> ManagementResponse {
         outcomes_unbound,
         stats_by_id,
     ) = rt.with_advisor(|advisor| {
-        if let Some(fresh) = fresh_profiles {
-            advisor.store_isolation_profiles(fresh);
-        }
-        let profiles = advisor.cached_isolation_profiles();
+        let profiles = if let Some(fresh) = fresh_profiles {
+            if advisor.store_isolation_profiles_if_gen(fresh.clone(), start_gen) {
+                advisor.cached_isolation_profiles()
+            } else {
+                // Config/auth mutated concurrently while we were fetching: return fresh snapshot
+                // without clobbering the newer cache invalidation generation.
+                let mut sorted = fresh;
+                sorted.sort_by(|a, b| a.id.cmp(&b.id));
+                sorted
+            }
+        } else {
+            advisor.cached_isolation_profiles()
+        };
         let now = std::time::Instant::now();
         let mut stats_by_id = HashMap::with_capacity(profiles.len());
         for p in &profiles {
-            if let Some(s) = advisor.auth_stats.get_mut(&p.id) {
+            if let Some(s) = advisor.auth_stats.get(&p.id) {
                 stats_by_id.insert(
                     p.id.clone(),
                     AuthStatSnapshot {
                         in_flight: s.in_flight,
                         bindings_applied: s.bindings_applied,
+                        bindings_superseded: s.bindings_superseded,
+                        bindings_unbound: s.bindings_unbound,
                         total_requests: s.total_requests,
-                        recent_failures: s.recent_failure_count(now),
+                        recent_failures: s.recent_failure_count_ro(now),
                         last_failure_status: s.last_failure_status,
                     },
                 );
@@ -200,6 +218,8 @@ fn handle_status(rt: &PluginRuntime) -> ManagementResponse {
                 "runtime": {
                     "in_flight": stat.map_or(0, |s| s.in_flight),
                     "bindings_applied": stat.map_or(0, |s| s.bindings_applied),
+                    "bindings_superseded": stat.map_or(0, |s| s.bindings_superseded),
+                    "bindings_unbound": stat.map_or(0, |s| s.bindings_unbound),
                     "total_requests": stat.map_or(0, |s| s.total_requests),
                     "recent_failures": stat.map_or(0, |s| s.recent_failures),
                     "last_failure_status": stat.and_then(|s| s.last_failure_status),
@@ -272,6 +292,7 @@ fn handle_status(rt: &PluginRuntime) -> ManagementResponse {
 #[serde(default)]
 struct ApplyProfilesRequest {
     dry_run: bool,
+    assign_default_user_agents: bool,
     overwrite_existing_user_agent: bool,
     provider: Option<String>,
     proxies: BTreeMap<String, String>,
@@ -303,7 +324,20 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
                 &json!({
                     "error": "invalid_proxy_url",
                     "credential": key,
-                    "message": "proxy_url must use http://, https://, socks5://, socks5h://, or be empty/direct/none",
+                    "message": "proxy_url must use http://, https://, socks5://, socks5h:// without path/query/fragment/whitespace, or be empty/direct/none",
+                }),
+            );
+        }
+    }
+
+    for (key, ua) in &req.user_agents {
+        if !is_valid_user_agent_setting(ua) {
+            return json_response(
+                400,
+                &json!({
+                    "error": "invalid_user_agent",
+                    "credential": key,
+                    "message": "user_agent must be <= 256 printable characters with no CR/LF/control characters, or empty/default/none to clear",
                 }),
             );
         }
@@ -344,8 +378,12 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
         .collect();
     matching_entries.sort_by_key(|a| a.name.to_ascii_lowercase());
 
+    let auto_assign_ua = req.assign_default_user_agents || req.overwrite_existing_user_agent;
+    let mut matched_proxy_keys: HashSet<String> = HashSet::new();
+    let mut matched_ua_keys: HashSet<String> = HashSet::new();
     let mut results = Vec::new();
     let mut updated_count = 0usize;
+    let mut proxies_modified = false;
 
     for (idx, entry) in matching_entries.iter().enumerate() {
         if entry.auth_index.is_empty() {
@@ -353,6 +391,18 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
                 "name": entry.name,
                 "status": "skipped",
                 "reason": "missing auth_index",
+            }));
+            continue;
+        }
+
+        // Avoid touching or reading unreferenced credentials unless opt-in default UA assignment was requested.
+        let pre_ua = lookup_credential_override(&req.user_agents, entry, &entry.name);
+        let pre_proxy = lookup_credential_override(&req.proxies, entry, &entry.name);
+        if !auto_assign_ua && pre_ua.is_none() && pre_proxy.is_none() && !entry.name.is_empty() {
+            results.push(json!({
+                "name": entry.name,
+                "id": entry.id,
+                "status": "unchanged",
             }));
             continue;
         }
@@ -400,8 +450,9 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
         };
 
         let mut modified = false;
+        let mut entry_proxy_modified = false;
 
-        // 1. User-Agent assignment
+        // 1. User-Agent assignment (explicit override, clear via ""/"none"/"default", or opt-in default profiles)
         let explicit_ua = lookup_credential_override(&req.user_agents, entry, &file_name);
         let existing_ua = obj
             .get("user_agent")
@@ -410,24 +461,32 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
             .unwrap_or("")
             .to_string();
 
-        let desired_ua = if let Some(custom) = explicit_ua {
-            Some(custom.trim().to_string())
-        } else if existing_ua.is_empty() || req.overwrite_existing_user_agent {
-            Some(select_machine_user_agent(idx).to_string())
-        } else {
-            None
-        };
-
-        if let Some(ua) = desired_ua
-            && !ua.is_empty()
-            && ua != existing_ua
+        if let Some((matched_key, custom)) = explicit_ua {
+            matched_ua_keys.insert(matched_key.to_string());
+            let trimmed = custom.trim();
+            if is_clear_user_agent_sentinel(trimmed) {
+                if obj.remove("user_agent").is_some() {
+                    modified = true;
+                }
+            } else if trimmed != existing_ua {
+                obj.insert("user_agent".to_string(), Value::String(trimmed.to_string()));
+                modified = true;
+            }
+        } else if (req.assign_default_user_agents && existing_ua.is_empty())
+            || req.overwrite_existing_user_agent
         {
-            obj.insert("user_agent".to_string(), Value::String(ua));
-            modified = true;
+            let default_ua = select_machine_user_agent(idx);
+            if default_ua != existing_ua {
+                obj.insert("user_agent".to_string(), Value::String(default_ua.to_string()));
+                modified = true;
+            }
         }
 
         // 2. Optional proxy_url assignment
-        if let Some(proxy_val) = lookup_credential_override(&req.proxies, entry, &file_name) {
+        if let Some((matched_key, proxy_val)) =
+            lookup_credential_override(&req.proxies, entry, &file_name)
+        {
+            matched_proxy_keys.insert(matched_key.to_string());
             let trimmed = proxy_val.trim();
             let existing_proxy = obj
                 .get("proxy_url")
@@ -440,10 +499,12 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
             {
                 if obj.remove("proxy_url").is_some() {
                     modified = true;
+                    entry_proxy_modified = true;
                 }
             } else if trimmed != existing_proxy {
                 obj.insert("proxy_url".to_string(), Value::String(trimmed.to_string()));
                 modified = true;
+                entry_proxy_modified = true;
             }
         }
 
@@ -490,6 +551,7 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
         ) {
             Ok(_) => {
                 updated_count += 1;
+                proxies_modified |= entry_proxy_modified;
                 results.push(json!({
                     "name": file_name,
                     "id": entry.id,
@@ -513,16 +575,42 @@ fn handle_profiles_apply(body: &[u8], rt: &PluginRuntime) -> ManagementResponse 
         rt.with_advisor(|advisor| advisor.invalidate_isolation_cache());
     }
 
-    json_response(
-        200,
-        &json!({
-            "dry_run": req.dry_run,
-            "provider": target_provider,
-            "updated": updated_count,
-            "total": matching_entries.len(),
-            "results": results,
-        }),
-    )
+    let unmatched_proxies: Vec<&String> = req
+        .proxies
+        .keys()
+        .filter(|k| !matched_proxy_keys.contains(*k))
+        .collect();
+    let unmatched_user_agents: Vec<&String> = req
+        .user_agents
+        .keys()
+        .filter(|k| !matched_ua_keys.contains(*k))
+        .collect();
+
+    let mut payload = json!({
+        "dry_run": req.dry_run,
+        "provider": target_provider,
+        "updated": updated_count,
+        "total": matching_entries.len(),
+        "unmatched_overrides": {
+            "proxies": unmatched_proxies,
+            "user_agents": unmatched_user_agents,
+        },
+        "results": results,
+    });
+    if !req.dry_run
+        && proxies_modified
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "warning".to_string(),
+            Value::String(
+                "Updated proxy_url on disk via host.auth.save. In CLIProxyAPI, in-memory Antigravity auth ProxyURL reloads when the auth file watcher picks up the change (or after reload/restart). Verify via GET /v0/management/agy-bridge/status."
+                    .to_string(),
+            ),
+        );
+    }
+
+    json_response(200, &payload)
 }
 
 fn handle_recommended_config() -> ManagementResponse {
@@ -612,22 +700,47 @@ POST /v0/management/agy-bridge/profiles/apply</pre>
     }
 }
 
+fn is_clear_user_agent_sentinel(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("default")
+}
+
+pub fn is_valid_user_agent_setting(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if is_clear_user_agent_sentinel(trimmed) {
+        return true;
+    }
+    trimmed.len() <= 256 && !trimmed.chars().any(char::is_control)
+}
+
 fn lookup_credential_override<'a>(
     map: &'a BTreeMap<String, String>,
     entry: &crate::abi::HostAuthFileEntry,
     file_name: &str,
-) -> Option<&'a str> {
-    for candidate in [
+) -> Option<(&'a str, &'a str)> {
+    let candidates = [
         file_name,
         entry.name.as_str(),
         entry.id.as_str(),
         entry.auth_index.as_str(),
         entry.email.as_str(),
-    ] {
+    ];
+    for candidate in candidates {
         if !candidate.is_empty()
-            && let Some(val) = map.get(candidate)
+            && let Some((k, v)) = map.get_key_value(candidate)
         {
-            return Some(val.as_str());
+            return Some((k.as_str(), v.as_str()));
+        }
+    }
+    for candidate in candidates {
+        if candidate.is_empty() {
+            continue;
+        }
+        for (k, v) in map {
+            if k.eq_ignore_ascii_case(candidate) {
+                return Some((k.as_str(), v.as_str()));
+            }
         }
     }
     None
@@ -635,25 +748,6 @@ fn lookup_credential_override<'a>(
 
 pub fn select_machine_user_agent(index: usize) -> &'static str {
     MACHINE_USER_AGENT_PROFILES[index % MACHINE_USER_AGENT_PROFILES.len()]
-}
-
-pub fn is_valid_proxy_setting(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("direct")
-        || trimmed.eq_ignore_ascii_case("none")
-    {
-        return true;
-    }
-    match url::Url::parse(trimmed) {
-        Ok(parsed) => {
-            matches!(
-                parsed.scheme().to_ascii_lowercase().as_str(),
-                "http" | "https" | "socks5" | "socks5h"
-            ) && parsed.host_str().is_some()
-        }
-        Err(_) => false,
-    }
 }
 
 fn json_response(status_code: i32, payload: &Value) -> ManagementResponse {

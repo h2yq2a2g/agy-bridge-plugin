@@ -22,7 +22,7 @@ Native **CLIProxyAPI (v8.1.29+, Plugin Schema v15)** dynamic-library plugin writ
 4. **Per-Auth Machine Profile Provisioner & Isolation Audit (Management API)**
    - CPA already isolates TCP/TLS connection pools per auth (`proxy_url` + `auth.ID`) and resolves per-credential `user_agent` from each auth JSON file.
    - `GET /v0/management/agy-bridge/status` audits every credential for missing/shared `proxy_url` (with credentials redacted) and missing/duplicate `user_agent`, plus live in-flight & binding stats.
-   - `POST /v0/management/agy-bridge/profiles/apply` deterministically assigns verified Antigravity Hub OS/arch `user_agent` profiles (and optional per-auth `proxy_url` mappings) directly into auth `.json` files via CPA `host.auth.get` / `host.auth.save` without touching OAuth tokens.
+   - `POST /v0/management/agy-bridge/profiles/apply` updates explicit per-auth `proxy_url` and/or `user_agent` overrides (or deterministically assigns default Antigravity Hub OS/arch `user_agent` profiles when `"assign_default_user_agents": true` is requested) directly into auth `.json` files via CPA `host.auth.get` / `host.auth.save` without touching OAuth tokens. Set a `user_agents` entry to `""`/`"default"`/`"none"` to clear an override and delegate back to CPA's native `user-agent-platform` auto-updater.
    - `GET /v0/management/agy-bridge/recommended-config` returns the optimal `config.yaml` snippet for CPA `v8.1.29+`.
 
 > **Important note on multi-account isolation:** No plugin can guarantee 100% immunity against upstream server-side heuristics if multiple credentials egress from the same IP address or violate provider terms. For strong per-machine isolation, pair this plugin with a **distinct residential/ISP `proxy_url` per credential**, pinned `user_agent` profiles (`profiles/apply`), and CPA's native `session-affinity` + `session-affinity-subagents`.
@@ -56,7 +56,7 @@ routing:
   strategy: round-robin
   session-affinity: true
   session-affinity-ttl: "90m"
-  session-affinity-subagents: true
+  session-affinity-subagents: false
   session-affinity-rebind-on: "quota"
 
 plugins:

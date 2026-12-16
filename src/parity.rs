@@ -1,6 +1,6 @@
 //! Request header normalization and Gemini JSON / SSE response parity hooks.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::abi::{
     HeaderMap, RequestInterceptRequest, RequestInterceptResponse, ResponseInterceptRequest,
@@ -40,12 +40,19 @@ pub fn intercept_request_before(req: &RequestInterceptRequest) -> RequestInterce
         clear_headers.push("X-Parent-Session-Id".to_string());
     }
 
-    // Strip agy-bridge diagnostic headers so upstream Google/Cloud Code servers never see them.
-    if header_first(headers, "x-agy-bridge-client").is_some() {
-        clear_headers.push("X-Agy-Bridge-Client".to_string());
-    }
-    if header_first(headers, "x-agy-bridge-request-type").is_some() {
-        clear_headers.push("X-Agy-Bridge-Request-Type".to_string());
+    // Strip all agy-bridge diagnostic headers (`X-Agy-Bridge-*`, including empty values)
+    // so upstream Google/Cloud Code servers never see bridge-internal headers.
+    const BRIDGE_HEADER_PREFIX: &str = "x-agy-bridge-";
+    if let Some(map) = headers {
+        for key in map.keys() {
+            if key.len() >= BRIDGE_HEADER_PREFIX.len()
+                && key
+                    .get(..BRIDGE_HEADER_PREFIX.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(BRIDGE_HEADER_PREFIX))
+            {
+                clear_headers.push(key.clone());
+            }
+        }
     }
 
     RequestInterceptResponse {
@@ -115,16 +122,29 @@ pub fn intercept_stream_chunk(
     {
         return None;
     }
-    if req.body.is_empty() || !cfg.strip_internal_usage_fields {
+    if req.body.is_empty() || (!cfg.strip_internal_usage_fields && !cfg.preserve_stream_parity) {
         return None;
     }
 
-    // Ultra-fast byte scan: skip parsing completely unless an internal key appears.
-    if !contains_internal_usage_key(&req.body) {
+    let fallback_model = effective_model_version(&req.model, &req.requested_model);
+
+    // Ultra-fast byte scan: skip parsing completely unless an internal key appears
+    // or stream parity needs to backfill a missing/null/empty `modelVersion`.
+    let has_internal = cfg.strip_internal_usage_fields && contains_internal_usage_key(&req.body);
+    let needs_model_version = cfg.preserve_stream_parity
+        && fallback_model.is_some()
+        && might_need_model_version(&req.body);
+
+    if !has_internal && !needs_model_version {
         return None;
     }
 
-    let rewritten = rewrite_sse_chunk(&req.body)?;
+    let rewritten = rewrite_sse_chunk(
+        &req.body,
+        cfg.strip_internal_usage_fields,
+        cfg.preserve_stream_parity,
+        fallback_model.as_deref(),
+    )?;
     Some(StreamChunkInterceptResponse {
         headers: None,
         body: Some(rewritten),
@@ -133,13 +153,25 @@ pub fn intercept_stream_chunk(
     })
 }
 
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 fn contains_internal_usage_key(bytes: &[u8]) -> bool {
-    bytes
-        .windows(b"cpaUsageMetadata".len())
-        .any(|w| w == b"cpaUsageMetadata")
-        || bytes
-            .windows(b"cpa_usage_metadata".len())
-            .any(|w| w == b"cpa_usage_metadata")
+    contains_bytes(bytes, b"cpaUsageMetadata") || contains_bytes(bytes, b"cpa_usage_metadata")
+}
+
+fn might_need_model_version(bytes: &[u8]) -> bool {
+    if !contains_bytes(bytes, b"\"candidates\"") {
+        return false;
+    }
+    if !contains_bytes(bytes, b"\"modelVersion\"") {
+        return true;
+    }
+    contains_bytes(bytes, b"\"modelVersion\":null")
+        || contains_bytes(bytes, b"\"modelVersion\": null")
+        || contains_bytes(bytes, b"\"modelVersion\":\"\"")
+        || contains_bytes(bytes, b"\"modelVersion\": \"\"")
 }
 
 fn effective_model_version(model: &str, requested_model: &str) -> Option<String> {
@@ -156,23 +188,67 @@ fn effective_model_version(model: &str, requested_model: &str) -> Option<String>
     }
 }
 
-fn strip_internal_keys_from_object(value: &mut Value) -> bool {
+fn is_missing_model_version(obj: &Map<String, Value>) -> bool {
+    obj.get("modelVersion")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+}
+
+fn apply_parity_to_object(
+    obj: &mut Map<String, Value>,
+    strip_internal: bool,
+    fill_model_version: bool,
+    fallback_model: Option<&str>,
+) -> bool {
     let mut changed = false;
-    if let Some(obj) = value.as_object_mut() {
+    if strip_internal {
         for key in INTERNAL_USAGE_KEYS {
             if obj.remove(key).is_some() {
                 changed = true;
             }
         }
-        if let Some(inner) = obj.get_mut("response").and_then(Value::as_object_mut) {
-            for key in INTERNAL_USAGE_KEYS {
-                if inner.remove(key).is_some() {
+    }
+    if fill_model_version
+        && let Some(model_ver) = fallback_model
+        && obj.contains_key("candidates")
+        && is_missing_model_version(obj)
+    {
+        obj.insert(
+            "modelVersion".to_string(),
+            Value::String(model_ver.to_string()),
+        );
+        changed = true;
+    }
+    if let Some(inner) = obj.get_mut("response").and_then(Value::as_object_mut)
+        && apply_parity_to_object(inner, strip_internal, fill_model_version, fallback_model)
+    {
+        changed = true;
+    }
+    changed
+}
+
+fn apply_parity_to_value(
+    value: &mut Value,
+    strip_internal: bool,
+    fill_model_version: bool,
+    fallback_model: Option<&str>,
+) -> bool {
+    match value {
+        Value::Object(obj) => {
+            apply_parity_to_object(obj, strip_internal, fill_model_version, fallback_model)
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                if apply_parity_to_value(item, strip_internal, fill_model_version, fallback_model) {
                     changed = true;
                 }
             }
+            changed
         }
+        _ => false,
     }
-    changed
 }
 
 fn rewrite_gemini_json_payload(
@@ -183,63 +259,91 @@ fn rewrite_gemini_json_payload(
 ) -> Option<Vec<u8>> {
     // Fast-path check before parsing JSON
     let has_internal = strip_internal && contains_internal_usage_key(body);
-    let might_need_model_version = fill_model_version
-        && fallback_model.is_some()
-        && !body
-            .windows(b"\"modelVersion\"".len())
-            .any(|w| w == b"\"modelVersion\"");
+    let needs_model_version =
+        fill_model_version && fallback_model.is_some() && might_need_model_version(body);
 
-    if !has_internal && !might_need_model_version {
+    if !has_internal && !needs_model_version {
         return None;
     }
 
     let mut value: Value = serde_json::from_slice(body).ok()?;
-    let mut changed = false;
-
-    if strip_internal && strip_internal_keys_from_object(&mut value) {
-        changed = true;
-    }
-
-    if fill_model_version
-        && let Some(model_ver) = fallback_model
-        && let Some(obj) = value.as_object_mut()
-        && obj.contains_key("candidates")
-        && !obj.contains_key("modelVersion")
-    {
-        obj.insert(
-            "modelVersion".to_string(),
-            Value::String(model_ver.to_string()),
-        );
-        changed = true;
-    }
-
-    if !changed {
+    if !apply_parity_to_value(&mut value, strip_internal, fill_model_version, fallback_model) {
         return None;
     }
     serde_json::to_vec(&value).ok()
 }
 
-fn rewrite_sse_chunk(chunk: &[u8]) -> Option<Vec<u8>> {
+fn rewrite_sse_chunk(
+    chunk: &[u8],
+    strip_internal: bool,
+    fill_model_version: bool,
+    fallback_model: Option<&str>,
+) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(chunk).ok()?;
 
-    // Handle raw JSON chunk (non-SSE framed) just in case
-    let trimmed = text.trim();
-    if trimmed.starts_with('{') {
+    // Handle raw JSON object or array chunk (non-SSE framed), preserving exact trailing suffix.
+    let trimmed_end = text.trim_end();
+    let trimmed = trimmed_end.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
         let mut value: Value = serde_json::from_str(trimmed).ok()?;
-        if !strip_internal_keys_from_object(&mut value) {
+        if !apply_parity_to_value(&mut value, strip_internal, fill_model_version, fallback_model) {
             return None;
         }
-        let mut out = serde_json::to_vec(&value).ok()?;
-        if text.ends_with("\r\n") {
-            out.extend_from_slice(b"\r\n");
-        } else if text.ends_with('\n') {
-            out.push(b'\n');
-        }
+        let leading_ws = &text[..text.len() - text.trim_start().len()];
+        let trailing_ws = &text[trimmed_end.len()..];
+        let mut out = Vec::with_capacity(text.len());
+        out.extend_from_slice(leading_ws.as_bytes());
+        out.extend_from_slice(&serde_json::to_vec(&value).ok()?);
+        out.extend_from_slice(trailing_ws.as_bytes());
         return Some(out);
     }
 
     let mut changed = false;
     let mut output = String::with_capacity(text.len());
+
+    // Buffer consecutive `data:` lines belonging to the same SSE event so multi-line JSON payloads work.
+    let mut pending_raw_lines: Vec<&str> = Vec::new();
+    let mut pending_data_lines: Vec<&str> = Vec::new();
+    let mut pending_newline: &str = "\n";
+
+    let flush_data_block = |pending_raw: &mut Vec<&str>,
+                            pending_data: &mut Vec<&str>,
+                            newline: &str,
+                            out: &mut String,
+                            changed: &mut bool| {
+        if pending_raw.is_empty() {
+            return;
+        }
+        let joined = if pending_data.len() == 1 {
+            std::borrow::Cow::Borrowed(pending_data[0])
+        } else {
+            std::borrow::Cow::Owned(pending_data.join("\n"))
+        };
+        let payload = joined.trim();
+        let payload_bytes = payload.as_bytes();
+        let should_try_parse = (payload.starts_with('{') || payload.starts_with('['))
+            && ((strip_internal && contains_internal_usage_key(payload_bytes))
+                || (fill_model_version
+                    && fallback_model.is_some()
+                    && might_need_model_version(payload_bytes)));
+
+        if should_try_parse
+            && let Ok(mut value) = serde_json::from_str::<Value>(payload)
+            && apply_parity_to_value(&mut value, strip_internal, fill_model_version, fallback_model)
+            && let Ok(serialized) = serde_json::to_string(&value)
+        {
+            out.push_str("data: ");
+            out.push_str(&serialized);
+            out.push_str(newline);
+            *changed = true;
+        } else {
+            for raw_seg in pending_raw.iter() {
+                out.push_str(raw_seg);
+            }
+        }
+        pending_raw.clear();
+        pending_data.clear();
+    };
 
     for segment in text.split_inclusive('\n') {
         let (line_no_nl, newline) = if let Some(s) = segment.strip_suffix("\r\n") {
@@ -251,23 +355,30 @@ fn rewrite_sse_chunk(chunk: &[u8]) -> Option<Vec<u8>> {
         };
 
         if let Some(rest) = line_no_nl.strip_prefix("data:") {
-            let trimmed_data = rest.trim_start();
-            if trimmed_data.starts_with('{')
-                && contains_internal_usage_key(trimmed_data.as_bytes())
-                && let Ok(mut value) = serde_json::from_str::<Value>(trimmed_data)
-                && strip_internal_keys_from_object(&mut value)
-                && let Ok(serialized) = serde_json::to_string(&value)
-            {
-                output.push_str("data: ");
-                output.push_str(&serialized);
-                output.push_str(newline);
-                changed = true;
-                continue;
-            }
+            // Per SSE spec, strip at most one leading space after `data:`.
+            let data_part = rest.strip_prefix(' ').unwrap_or(rest);
+            pending_raw_lines.push(segment);
+            pending_data_lines.push(data_part);
+            pending_newline = newline;
+        } else {
+            flush_data_block(
+                &mut pending_raw_lines,
+                &mut pending_data_lines,
+                pending_newline,
+                &mut output,
+                &mut changed,
+            );
+            output.push_str(segment);
         }
-
-        output.push_str(segment);
     }
+
+    flush_data_block(
+        &mut pending_raw_lines,
+        &mut pending_data_lines,
+        pending_newline,
+        &mut output,
+        &mut changed,
+    );
 
     if changed {
         Some(output.into_bytes())

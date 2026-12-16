@@ -25,9 +25,13 @@ pub struct ModelSpec {
 }
 
 const DEFAULT_METHODS: &[&str] = &["generateContent", "streamGenerateContent", "countTokens"];
+const EMBED_METHODS: &[&str] = &["embedContent"];
 const TEXT_IMAGE_AUDIO_VIDEO: &[&str] = &["text", "image", "audio", "video"];
 const TEXT_IMAGE: &[&str] = &["text", "image"];
 const TEXT_ONLY: &[&str] = &["text"];
+const IMAGE_ONLY: &[&str] = &["image"];
+const VIDEO_ONLY: &[&str] = &["video"];
+const AUDIO_ONLY: &[&str] = &["audio"];
 
 /// Curated Google Gemini & Antigravity model specifications aligned with CPA v8.1.29 `models.json`.
 static KNOWN_MODELS: &[ModelSpec] = &[
@@ -313,11 +317,44 @@ static KNOWN_MODELS: &[ModelSpec] = &[
     },
 ];
 
+fn strip_effort_suffix(id: &str) -> &str {
+    for suffix in ["-xhigh", "-high", "-medium", "-low", "-minimal"] {
+        if let Some(prefix) = id
+            .len()
+            .checked_sub(suffix.len())
+            .filter(|&i| id.is_char_boundary(i) && id[i..].eq_ignore_ascii_case(suffix))
+            .map(|i| &id[..i])
+            && !prefix.is_empty()
+        {
+            return prefix;
+        }
+    }
+    id
+}
+
 pub fn lookup_model_spec(model_id: &str) -> Option<&'static ModelSpec> {
+    lookup_model_spec_with_exact(model_id).map(|(spec, _)| spec)
+}
+
+fn lookup_model_spec_with_exact(model_id: &str) -> Option<(&'static ModelSpec, bool)> {
     let normalized = strip_models_prefix(model_id);
-    KNOWN_MODELS
+    if let Some(exact) = KNOWN_MODELS
         .iter()
         .find(|spec| spec.id.eq_ignore_ascii_case(normalized))
+    {
+        return Some((exact, true));
+    }
+    let base = strip_effort_suffix(normalized);
+    if base.len() != normalized.len() {
+        return KNOWN_MODELS
+            .iter()
+            .find(|spec| {
+                spec.id.eq_ignore_ascii_case(base)
+                    || strip_effort_suffix(spec.id).eq_ignore_ascii_case(base)
+            })
+            .map(|spec| (spec, false));
+    }
+    None
 }
 
 pub fn strip_models_prefix(name: &str) -> &str {
@@ -325,6 +362,13 @@ pub fn strip_models_prefix(name: &str) -> &str {
         .strip_prefix("models/")
         .or_else(|| name.trim().strip_prefix("publishers/google/models/"))
         .unwrap_or_else(|| name.trim())
+}
+
+fn is_o_series_reasoning_model(lower: &str) -> bool {
+    matches!(lower, "o1" | "o3" | "o4")
+        || lower.starts_with("o1-")
+        || lower.starts_with("o3-")
+        || lower.starts_with("o4-")
 }
 
 /// Heuristic fallback for reasoning/thinking capability on unlisted models.
@@ -336,16 +380,22 @@ pub fn infer_thinking_support(model_id: &str) -> bool {
         || lower.contains("tts")
         || lower.contains("whisper")
         || lower.contains("non-thinking")
-        || lower.starts_with("gemini-2.0-")
-        || lower.starts_with("gemini-1.5-")
-        || lower.starts_with("gemini-1.0-")
         || lower.starts_with("gpt-oss-")
     {
         return false;
     }
-    lower.contains("thinking")
-        || lower.contains("reasoner")
-        || lower.starts_with("gemini-2.5-")
+    // Check explicit thinking/reasoner markers before legacy generation exclusions
+    // so e.g. `gemini-2.0-flash-thinking-exp` is classified as thinking-capable.
+    if lower.contains("thinking") || lower.contains("reasoner") {
+        return true;
+    }
+    if lower.starts_with("gemini-2.0-")
+        || lower.starts_with("gemini-1.5-")
+        || lower.starts_with("gemini-1.0-")
+    {
+        return false;
+    }
+    lower.starts_with("gemini-2.5-")
         || lower.starts_with("gemini-3")
         || lower.starts_with("gemini-4")
         || lower.starts_with("claude-sonnet-4")
@@ -353,11 +403,14 @@ pub fn infer_thinking_support(model_id: &str) -> bool {
         || lower.starts_with("claude-sonnet-5")
         || lower.starts_with("claude-opus-5")
         || lower.starts_with("claude-haiku-4.5")
+        || lower.starts_with("claude-haiku-4-5")
         || lower.starts_with("claude-haiku-5")
         || lower.starts_with("claude-fable-")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
+        || lower.starts_with("gpt-5")
+        || lower.starts_with("gpt-6")
+        || lower.starts_with("grok-4")
+        || lower.starts_with("kimi-k")
+        || is_o_series_reasoning_model(&lower)
         || lower.starts_with("qwq")
         || lower.contains("-r1")
 }
@@ -405,7 +458,9 @@ fn is_excluded(model_id: &str, patterns: &[String]) -> bool {
 }
 
 /// Queries CPA `host.auth.models` to determine which model IDs belong to `filter_providers`.
-/// Returns `None` if filtering is disabled or host callback is unavailable/empty (safe fallback).
+/// Returns `None` only when filtering is disabled or the host RPC fails.
+/// When the host RPC succeeds with zero matching models, returns `Some(empty)` (fail-closed)
+/// so models from disallowed providers never leak into `/v1beta/models`.
 fn resolve_allowed_provider_models(filter_providers: &[String]) -> Option<HashSet<String>> {
     if filter_providers.is_empty() {
         return None;
@@ -425,11 +480,70 @@ fn resolve_allowed_provider_models(filter_providers: &[String]) -> Option<HashSe
             }
         }
     }
-    if allowed_models.is_empty() {
-        None
+    Some(allowed_models)
+}
+
+fn is_missing_str(obj: &Map<String, Value>, key: &str) -> bool {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+}
+
+fn is_missing_array(obj: &Map<String, Value>, key: &str) -> bool {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| arr.is_empty())
+        .unwrap_or(true)
+}
+
+fn is_missing_bool(obj: &Map<String, Value>, key: &str) -> bool {
+    obj.get(key).and_then(Value::as_bool).is_none()
+}
+
+fn infer_unlisted_modalities(lower: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    let input = if lower.contains("embed") {
+        TEXT_ONLY
+    } else if lower.starts_with("gemini-") {
+        TEXT_IMAGE_AUDIO_VIDEO
+    } else if lower.starts_with("claude-") || lower.contains("image") || lower.contains("vision") {
+        TEXT_IMAGE
     } else {
-        Some(allowed_models)
+        TEXT_ONLY
+    };
+
+    let output = if lower.contains("imagen") {
+        IMAGE_ONLY
+    } else if lower.contains("image") {
+        TEXT_IMAGE
+    } else if lower.contains("veo") {
+        VIDEO_ONLY
+    } else if lower.contains("tts") || lower.contains("audio") {
+        AUDIO_ONLY
+    } else {
+        TEXT_ONLY
+    };
+
+    (input, output)
+}
+
+fn infer_unlisted_token_limits(lower: &str) -> (u64, u64) {
+    if lower.contains("embed") {
+        return (2_048, 0);
     }
+    if lower.starts_with("gemini-2.5-")
+        || lower.starts_with("gemini-3")
+        || lower.starts_with("gemini-4")
+    {
+        return (1_048_576, 65_536);
+    }
+    if lower.starts_with("gemini-") {
+        return (1_048_576, 8_192);
+    }
+    if lower.starts_with("claude-") {
+        return (200_000, 64_000);
+    }
+    (128_000, 16_384)
 }
 
 /// Enriches a single Gemini `/v1beta/models` model entry in-place for Google server parity.
@@ -454,34 +568,43 @@ pub fn enrich_gemini_model_entry(obj: &mut Map<String, Value>, inject_thinking: 
         changed = true;
     }
 
-    let spec = lookup_model_spec(&bare_id);
-
-    if let Some(spec) = spec {
-        let missing_display = obj
-            .get("displayName")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().is_empty() || s.eq_ignore_ascii_case(&bare_id))
-            .unwrap_or(true);
-        if missing_display {
-            obj.insert(
-                "displayName".to_string(),
-                Value::String(spec.display_name.to_string()),
-            );
-            changed = true;
+    if let Some((spec, exact_match)) = lookup_model_spec_with_exact(&bare_id) {
+        if exact_match {
+            let missing_display = obj
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().is_empty() || s.eq_ignore_ascii_case(&bare_id))
+                .unwrap_or(true);
+            if missing_display {
+                obj.insert(
+                    "displayName".to_string(),
+                    Value::String(spec.display_name.to_string()),
+                );
+                changed = true;
+            }
+            let missing_desc = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().is_empty() || s.eq_ignore_ascii_case(&bare_id))
+                .unwrap_or(true);
+            if missing_desc {
+                obj.insert(
+                    "description".to_string(),
+                    Value::String(spec.description.to_string()),
+                );
+                changed = true;
+            }
+        } else {
+            if is_missing_str(obj, "displayName") {
+                obj.insert("displayName".to_string(), Value::String(bare_id.clone()));
+                changed = true;
+            }
+            if is_missing_str(obj, "description") {
+                obj.insert("description".to_string(), Value::String(bare_id.clone()));
+                changed = true;
+            }
         }
-        let missing_desc = obj
-            .get("description")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().is_empty() || s.eq_ignore_ascii_case(&bare_id))
-            .unwrap_or(true);
-        if missing_desc {
-            obj.insert(
-                "description".to_string(),
-                Value::String(spec.description.to_string()),
-            );
-            changed = true;
-        }
-        if !obj.contains_key("version") {
+        if is_missing_str(obj, "version") {
             obj.insert("version".to_string(), Value::String(spec.version.to_string()));
             changed = true;
         }
@@ -496,14 +619,14 @@ pub fn enrich_gemini_model_entry(obj: &mut Map<String, Value>, inject_thinking: 
             );
             changed = true;
         }
-        if !obj.contains_key("supportedInputModalities") {
+        if is_missing_array(obj, "supportedInputModalities") {
             obj.insert(
                 "supportedInputModalities".to_string(),
                 json!(spec.input_modalities),
             );
             changed = true;
         }
-        if !obj.contains_key("supportedOutputModalities") {
+        if is_missing_array(obj, "supportedOutputModalities") {
             obj.insert(
                 "supportedOutputModalities".to_string(),
                 json!(spec.output_modalities),
@@ -522,33 +645,81 @@ pub fn enrich_gemini_model_entry(obj: &mut Map<String, Value>, inject_thinking: 
             );
             changed = true;
         }
-        if inject_thinking && !obj.contains_key("thinking") {
+        if inject_thinking && is_missing_bool(obj, "thinking") {
             obj.insert("thinking".to_string(), Value::Bool(spec.thinking));
             changed = true;
         }
     } else {
-        if obj
-            .get("displayName")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true)
-        {
+        let lower = bare_id.to_ascii_lowercase();
+        let is_embedding = lower.contains("embed");
+
+        if is_missing_str(obj, "displayName") {
             obj.insert("displayName".to_string(), Value::String(bare_id.clone()));
             changed = true;
         }
-        let needs_methods = obj
-            .get("supportedGenerationMethods")
-            .and_then(Value::as_array)
-            .map(|arr| arr.is_empty())
-            .unwrap_or(true);
-        if needs_methods {
-            obj.insert(
-                "supportedGenerationMethods".to_string(),
-                json!(DEFAULT_METHODS),
-            );
+        if is_missing_str(obj, "description") {
+            let desc = obj
+                .get("displayName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&bare_id)
+                .to_string();
+            obj.insert("description".to_string(), Value::String(desc));
             changed = true;
         }
-        if inject_thinking && !obj.contains_key("thinking") {
+        if is_missing_str(obj, "version") {
+            obj.insert("version".to_string(), Value::String("1.0".to_string()));
+            changed = true;
+        }
+
+        let (default_in_limit, default_out_limit) = infer_unlisted_token_limits(&lower);
+        if obj.get("inputTokenLimit").and_then(Value::as_u64).unwrap_or(0) == 0
+            && default_in_limit > 0
+        {
+            obj.insert("inputTokenLimit".to_string(), json!(default_in_limit));
+            changed = true;
+        }
+        if obj.get("outputTokenLimit").and_then(Value::as_u64).unwrap_or(0) == 0
+            && default_out_limit > 0
+        {
+            obj.insert("outputTokenLimit".to_string(), json!(default_out_limit));
+            changed = true;
+        }
+
+        let (in_mod, out_mod) = infer_unlisted_modalities(&lower);
+        if is_missing_array(obj, "supportedInputModalities") {
+            obj.insert("supportedInputModalities".to_string(), json!(in_mod));
+            changed = true;
+        }
+        if is_missing_array(obj, "supportedOutputModalities") {
+            obj.insert("supportedOutputModalities".to_string(), json!(out_mod));
+            changed = true;
+        }
+
+        if is_embedding {
+            if is_missing_array(obj, "supportedGenerationMethods") {
+                obj.insert(
+                    "supportedGenerationMethods".to_string(),
+                    json!(EMBED_METHODS),
+                );
+                changed = true;
+            }
+        } else {
+            let needs_methods = obj
+                .get("supportedGenerationMethods")
+                .and_then(Value::as_array)
+                .map(|arr| arr.len() <= 1)
+                .unwrap_or(true);
+            if needs_methods {
+                obj.insert(
+                    "supportedGenerationMethods".to_string(),
+                    json!(DEFAULT_METHODS),
+                );
+                changed = true;
+            }
+        }
+
+        if inject_thinking && is_missing_bool(obj, "thinking") {
             obj.insert(
                 "thinking".to_string(),
                 Value::Bool(infer_thinking_support(&bare_id)),
