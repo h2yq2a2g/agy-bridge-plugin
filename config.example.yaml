@@ -15,7 +15,8 @@ oauth:
   providers:
     antigravity:
       user-agent-platform: windows/amd64
-      refresh-mode: lazy
+      # Keep proactive so /v1beta/models populates immediately on startup/reload (lazy defers catalog until first chat request).
+      refresh-mode: proactive
       skip-refresh-on-tos-violation: true
       strict-hub-envelope: true
       connection-pool:
