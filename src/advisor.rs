@@ -474,6 +474,7 @@ where
 {
     struct RawProfile {
         entry: HostAuthFileEntry,
+        proxy_route_key: String,
         proxy_host: String,
         user_agent: String,
     }
@@ -499,6 +500,7 @@ where
             .and_then(|v| v.get("proxy_url").and_then(Value::as_str))
             .map(str::trim)
             .unwrap_or("");
+        let proxy_route_key = proxy_route_key(proxy_url);
         let proxy_host = redact_proxy_host(proxy_url);
 
         let user_agent = doc
@@ -514,9 +516,9 @@ where
             entry.name.clone()
         };
 
-        if !proxy_host.is_empty() && !entry.disabled {
+        if !proxy_route_key.is_empty() && !entry.disabled {
             proxy_owners
-                .entry(proxy_host.clone())
+                .entry(proxy_route_key.clone())
                 .or_default()
                 .push(owner_key.clone());
         }
@@ -528,6 +530,7 @@ where
         normalized_entry.provider = provider;
         raw_list.push(RawProfile {
             entry: normalized_entry,
+            proxy_route_key,
             proxy_host,
             user_agent,
         });
@@ -540,10 +543,10 @@ where
         } else {
             raw.entry.name.clone()
         };
-        let has_proxy = !raw.proxy_host.is_empty();
+        let has_proxy = !raw.proxy_route_key.is_empty();
         let proxy_shared_with: Vec<String> = if has_proxy {
             proxy_owners
-                .get(&raw.proxy_host)
+                .get(&raw.proxy_route_key)
                 .map(|owners| {
                     owners
                         .iter()
@@ -598,7 +601,42 @@ where
     Ok(profiles)
 }
 
-/// Extracts `scheme://host:port` from a proxy URL while redacting username/password credentials.
+/// Computes a canonical proxy egress route key (`scheme://[username@]host[:port]`)
+/// with passwords stripped so multi-exit SOCKS5/HTTP gateways that route by username
+/// (e.g. sticky residential proxies or multi-WARP routers) are recognized as distinct routes.
+pub fn proxy_route_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return String::new();
+    }
+    if let Ok(parsed) = Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host_lower = host.to_ascii_lowercase();
+        let host_port = match parsed.port() {
+            Some(port) => format!("{host_lower}:{port}"),
+            None => host_lower,
+        };
+        let username = parsed.username().trim();
+        if !username.is_empty() {
+            return format!("{scheme}://{username}@{host_port}");
+        }
+        return format!("{scheme}://{host_port}");
+    }
+    // Fallback: strip any userinfo before `@`
+    if let Some((_, right)) = trimmed.rsplit_once('@') {
+        right.to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Formats a display-safe proxy identifier (`scheme://[user@]host[:port]`) with passwords
+/// always redacted and long token-like usernames (>16 chars) masked.
 pub fn redact_proxy_host(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -610,11 +648,17 @@ pub fn redact_proxy_host(raw: &str) -> String {
     if let Ok(parsed) = Url::parse(trimmed)
         && let Some(host) = parsed.host_str()
     {
-        let scheme = parsed.scheme();
-        return match parsed.port() {
-            Some(port) => format!("{scheme}://{host}:{port}"),
-            None => format!("{scheme}://{host}"),
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host_port = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
         };
+        let username = parsed.username().trim();
+        if !username.is_empty() {
+            let safe_user = mask_proxy_username(username);
+            return format!("{scheme}://{safe_user}@{host_port}");
+        }
+        return format!("{scheme}://{host_port}");
     }
     // Fallback: strip any userinfo before `@`
     if let Some((_, right)) = trimmed.rsplit_once('@') {
@@ -622,4 +666,14 @@ pub fn redact_proxy_host(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn mask_proxy_username(username: &str) -> String {
+    let chars: Vec<char> = username.chars().collect();
+    if chars.len() <= 16 {
+        return username.to_string();
+    }
+    let prefix: String = chars[..3].iter().collect();
+    let suffix: String = chars[chars.len() - 3..].iter().collect();
+    format!("{prefix}...{suffix}")
 }

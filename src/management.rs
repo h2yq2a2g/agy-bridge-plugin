@@ -123,6 +123,7 @@ fn handle_status(
     let mut missing_proxy_count = 0usize;
     let mut shared_proxy_count = 0usize;
     let mut missing_ua_count = 0usize;
+    let mut shared_ua_count = 0usize;
 
     let credentials: Vec<Value> = profiles
         .iter()
@@ -133,6 +134,7 @@ fn handle_status(
                     "missing_proxy" => missing_proxy_count += 1,
                     "shared_proxy" => shared_proxy_count += 1,
                     "missing_user_agent" => missing_ua_count += 1,
+                    "shared_user_agent" => shared_ua_count += 1,
                     _ => {}
                 }
             }
@@ -192,6 +194,11 @@ fn handle_status(
             "{missing_ua_count} active antigravity credential(s) have no pinned user_agent. Call POST /v0/management/agy-bridge/profiles/apply to assign deterministic per-machine User-Agent profiles."
         ));
     }
+    if shared_ua_count > 0 {
+        warnings.push(format!(
+            "{shared_ua_count} active antigravity credential(s) share an identical user_agent string."
+        ));
+    }
 
     let effective_schema = if negotiated_schema == 0 {
         crate::abi::SCHEMA_VERSION
@@ -223,6 +230,7 @@ fn handle_status(
                 "antigravity_missing_proxy": missing_proxy_count,
                 "antigravity_shared_proxy": shared_proxy_count,
                 "antigravity_missing_user_agent": missing_ua_count,
+                "antigravity_shared_user_agent": shared_ua_count,
             },
             "warnings": warnings,
             "credentials": credentials,

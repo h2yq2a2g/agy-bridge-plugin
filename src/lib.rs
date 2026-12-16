@@ -671,7 +671,15 @@ mod tests {
     fn isolation_audit_detects_shared_proxies_and_redacts_credentials() {
         assert_eq!(
             redact_proxy_host("socks5://alice:secret@10.0.0.1:1080"),
-            "socks5://10.0.0.1:1080"
+            "socks5://alice@10.0.0.1:1080"
+        );
+        assert_eq!(
+            redact_proxy_host("http://10.0.0.1:8080"),
+            "http://10.0.0.1:8080"
+        );
+        assert_eq!(
+            redact_proxy_host("http://super_secret_api_token_12345:pw@proxy.example.com:8080"),
+            "http://sup...345@proxy.example.com:8080"
         );
         assert!(is_valid_proxy_setting("socks5h://u:p@1.2.3.4:1080"));
         assert!(!is_valid_proxy_setting("ftp://1.2.3.4:21"));
@@ -691,25 +699,57 @@ mod tests {
                 provider: "antigravity".to_string(),
                 ..Default::default()
             },
+            HostAuthFileEntry {
+                id: "c.json".to_string(),
+                auth_index: "idx-c".to_string(),
+                name: "c.json".to_string(),
+                provider: "antigravity".to_string(),
+                ..Default::default()
+            },
+            HostAuthFileEntry {
+                id: "d.json".to_string(),
+                auth_index: "idx-d".to_string(),
+                name: "d.json".to_string(),
+                provider: "antigravity".to_string(),
+                ..Default::default()
+            },
         ];
 
         let profiles = build_isolation_profiles_from_entries(&entries, |idx| match idx {
+            // a and b share the exact same proxy route (same username on same gateway)
             "idx-a" => Some(json!({
-                "proxy_url": "http://u1:p1@9.9.9.9:8080",
+                "proxy_url": "http://shared_user:p1@9.9.9.9:8080",
                 "user_agent": "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
             })),
             "idx-b" => Some(json!({
-                "proxy_url": "http://u2:p2@9.9.9.9:8080",
+                "proxy_url": "http://shared_user:p2@9.9.9.9:8080",
                 "user_agent": "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=amd64; cl=1042482837)"
+            })),
+            // c and d share a multi-exit SOCKS5 gateway host but have distinct routing usernames (w38 vs w41)
+            "idx-c" => Some(json!({
+                "proxy_url": "socks5://w38:secret1@192.168.1.120:1080",
+                "user_agent": "antigravity/hub/2.40.0 (aidev_client; os_type=linux; arch=amd64; cl=1042482837)"
+            })),
+            "idx-d" => Some(json!({
+                "proxy_url": "socks5://w41:secret2@192.168.1.120:1080",
+                "user_agent": ""
             })),
             _ => None,
         })
         .expect("audit");
 
-        assert_eq!(profiles[0].proxy_host, "http://9.9.9.9:8080");
+        assert_eq!(profiles[0].proxy_host, "http://shared_user@9.9.9.9:8080");
         assert_eq!(profiles[0].isolation_status, "shared_proxy");
         assert_eq!(profiles[0].proxy_shared_with, vec!["b.json"]);
         assert!(profiles[0].user_agent_unique);
+
+        assert_eq!(profiles[2].proxy_host, "socks5://w38@192.168.1.120:1080");
+        assert!(profiles[2].proxy_shared_with.is_empty());
+        assert_eq!(profiles[2].isolation_status, "isolated");
+
+        assert_eq!(profiles[3].proxy_host, "socks5://w41@192.168.1.120:1080");
+        assert!(profiles[3].proxy_shared_with.is_empty());
+        assert_eq!(profiles[3].isolation_status, "missing_user_agent");
     }
 
     #[test]
