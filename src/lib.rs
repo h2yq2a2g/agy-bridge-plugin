@@ -715,7 +715,7 @@ mod tests {
             },
         ];
 
-        let profiles = build_isolation_profiles_from_entries(&entries, |idx| match idx {
+        let fetch = |idx: &str| match idx {
             // a and b share the exact same proxy route (same username on same gateway)
             "idx-a" => Some(json!({
                 "proxy_url": "http://shared_user:p1@9.9.9.9:8080",
@@ -735,8 +735,11 @@ mod tests {
                 "user_agent": ""
             })),
             _ => None,
-        })
-        .expect("audit");
+        };
+
+        // Default mode (require_per_auth_ua = false): delegating UA to CPA native user-agent-platform counts as isolated.
+        let profiles =
+            build_isolation_profiles_from_entries(&entries, false, fetch).expect("audit");
 
         assert_eq!(profiles[0].proxy_host, "http://shared_user@9.9.9.9:8080");
         assert_eq!(profiles[0].isolation_status, "shared_proxy");
@@ -749,7 +752,12 @@ mod tests {
 
         assert_eq!(profiles[3].proxy_host, "socks5://w41@192.168.1.120:1080");
         assert!(profiles[3].proxy_shared_with.is_empty());
-        assert_eq!(profiles[3].isolation_status, "missing_user_agent");
+        assert_eq!(profiles[3].isolation_status, "isolated");
+
+        // Strict per-auth UA mode (require_per_auth_ua = true): empty UA is flagged as missing_user_agent.
+        let strict_profiles =
+            build_isolation_profiles_from_entries(&entries, true, fetch).expect("strict audit");
+        assert_eq!(strict_profiles[3].isolation_status, "missing_user_agent");
     }
 
     #[test]

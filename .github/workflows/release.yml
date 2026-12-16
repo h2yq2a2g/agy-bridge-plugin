@@ -38,7 +38,7 @@ jobs:
             src: agy_bridge_plugin.dll
             libname: agy-bridge-plugin.dll
             cross_arm64: false
-          - os: macos-latest
+          - os: macos-14
             target: aarch64-apple-darwin
             goos: darwin
             goarch: arm64

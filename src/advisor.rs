@@ -248,7 +248,11 @@ impl AdvisorState {
         self.isolation_cache.refreshed_at = None;
     }
 
-    pub fn refresh_isolation_profiles(&mut self, force: bool) -> Vec<AuthIsolationProfile> {
+    pub fn refresh_isolation_profiles(
+        &mut self,
+        force: bool,
+        require_per_auth_ua: bool,
+    ) -> Vec<AuthIsolationProfile> {
         let now = Instant::now();
         let cache_fresh = !force
             && self
@@ -260,7 +264,7 @@ impl AdvisorState {
             return self.sorted_cached_profiles();
         }
 
-        if let Ok(profiles) = fetch_live_isolation_profiles() {
+        if let Ok(profiles) = fetch_live_isolation_profiles(require_per_auth_ua) {
             self.isolation_cache.profiles_by_id.clear();
             for p in profiles {
                 self.isolation_cache
@@ -314,7 +318,7 @@ impl AdvisorState {
         }
 
         if cfg.prefer_isolated_proxy_auths {
-            let _ = self.refresh_isolation_profiles(false);
+            let _ = self.refresh_isolation_profiles(false, cfg.require_per_auth_user_agent);
         }
 
         let now = Instant::now();
@@ -407,7 +411,9 @@ impl AdvisorState {
             } else if profile.has_proxy && !profile.proxy_shared_with.is_empty() {
                 score -= 500;
             }
-            if !profile.user_agent.is_empty() && profile.user_agent_unique {
+            if (!profile.user_agent.is_empty() && profile.user_agent_unique)
+                || (!cfg.require_per_auth_user_agent && profile.user_agent.is_empty())
+            {
                 score += 500;
             }
         }
@@ -453,9 +459,11 @@ fn extract_selection_id(req: &SchedulerPickRequest) -> Option<String> {
 }
 
 /// Fetches all credentials from CPA host and audits per-auth `proxy_url` & `user_agent` isolation.
-pub fn fetch_live_isolation_profiles() -> Result<Vec<AuthIsolationProfile>, String> {
+pub fn fetch_live_isolation_profiles(
+    require_per_auth_ua: bool,
+) -> Result<Vec<AuthIsolationProfile>, String> {
     let list: HostAuthListResponse = host_call_json(METHOD_HOST_AUTH_LIST, &serde_json::json!({}))?;
-    build_isolation_profiles_from_entries(&list.files, |auth_index| {
+    build_isolation_profiles_from_entries(&list.files, require_per_auth_ua, |auth_index| {
         host_call_json::<_, HostAuthGetResponse>(
             METHOD_HOST_AUTH_GET,
             &HostAuthGetRequest { auth_index },
@@ -467,6 +475,7 @@ pub fn fetch_live_isolation_profiles() -> Result<Vec<AuthIsolationProfile>, Stri
 
 pub fn build_isolation_profiles_from_entries<F>(
     entries: &[HostAuthFileEntry],
+    require_per_auth_ua: bool,
     mut fetch_json: F,
 ) -> Result<Vec<AuthIsolationProfile>, String>
 where
@@ -571,7 +580,11 @@ where
         } else if !proxy_shared_with.is_empty() {
             "shared_proxy".to_string()
         } else if raw.user_agent.is_empty() {
-            "missing_user_agent".to_string()
+            if require_per_auth_ua {
+                "missing_user_agent".to_string()
+            } else {
+                "isolated".to_string()
+            }
         } else if !ua_unique {
             "shared_user_agent".to_string()
         } else {

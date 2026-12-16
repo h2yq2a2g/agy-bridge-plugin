@@ -39,8 +39,13 @@ pub struct PluginConfig {
     /// Window (in seconds) during which newly created sessions prefer other credentials.
     pub session_spread_window_sec: u64,
 
-    /// Prefer credentials configured with a dedicated (non-shared) `proxy_url` and unique `user_agent`.
+    /// Prefer credentials configured with a dedicated (non-shared) `proxy_url`.
     pub prefer_isolated_proxy_auths: bool,
+
+    /// Flag credentials without a per-file `user_agent` override as `missing_user_agent`.
+    /// Leave false (default) when using CPA's native `oauth.providers.antigravity.user-agent-platform`
+    /// so CPA's built-in Hub version auto-updater keeps User-Agent versions fresh automatically.
+    pub require_per_auth_user_agent: bool,
 }
 
 impl Default for PluginConfig {
@@ -55,6 +60,7 @@ impl Default for PluginConfig {
             max_in_flight_per_auth: 2,
             session_spread_window_sec: 120,
             prefer_isolated_proxy_auths: true,
+            require_per_auth_user_agent: false,
         }
     }
 }
@@ -178,7 +184,14 @@ pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
                     field_type: "boolean".to_string(),
                     default: Some(json!(true)),
                     enum_values: Vec::new(),
-                    description: "Prefer credentials with a dedicated non-shared proxy_url and unique user_agent during new session assignment.".to_string(),
+                    description: "Prefer credentials with a dedicated non-shared proxy_url during new session assignment.".to_string(),
+                },
+                ConfigField {
+                    name: "require_per_auth_user_agent".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(false)),
+                    enum_values: Vec::new(),
+                    description: "Flag credentials without a per-file user_agent override as missing_user_agent. Leave false (default) when delegating to CPA's native user-agent-platform auto-updater.".to_string(),
                 },
             ],
         },

@@ -1,8 +1,8 @@
-# Recommended CLIProxyAPI (v8.1.29+) configuration for agy-bridge + agy-bridge-plugin.
+# Recommended CLIProxyAPI (v8.1.28+) configuration for agy-bridge + agy-bridge-plugin.
 # Merge these sections into your CPA config.yaml.
 
 # 1. Native v8 session pinning & subagent isolation
-#    Keeps each Antigravity conversation and its subagents pinned to one credential/machine profile.
+#    Keeps each Antigravity conversation and its subagents pinned to one credential/proxy.
 routing:
   strategy: round-robin
   session-affinity: true
@@ -10,14 +10,25 @@ routing:
   session-affinity-subagents: true
   session-affinity-rebind-on: "quota"
 
-# 2. Load agy-bridge-plugin
-#    Copy/rename compiled library to:
-#      Windows: ./plugins/agy-bridge-plugin.dll
-#      Linux:   ./plugins/agy-bridge-plugin.so
-#      macOS:   ./plugins/agy-bridge-plugin.dylib
+# 2. Native Antigravity Hub client parity & safe OAuth refresh behavior
+oauth:
+  providers:
+    antigravity:
+      user-agent-platform: windows/amd64
+      refresh-mode: lazy
+      skip-refresh-on-tos-violation: true
+      strict-hub-envelope: true
+      connection-pool:
+        enabled: true
+        reuse-within-turn: true
+        share-with-probes: true
+
+# 3. Load agy-bridge-plugin (or install via CPA Plugin Store using store-sources below)
 plugins:
   enabled: true
-  dir: "./plugins"
+  dir: "plugins"
+  store-sources:
+    - "https://raw.githubusercontent.com/h2yq2a2g/agy-bridge-plugin/main/registry.json"
   configs:
     agy-bridge-plugin:
       enabled: true
@@ -42,11 +53,15 @@ plugins:
       # Preserve Google Gemini response fields (including missing `modelVersion`) while leaving thoughtSignature untouched.
       preserve_stream_parity: true
 
-      # Soft per-auth concurrency ceiling used by SessionBindingAdvisor when assigning new sessions.
+      # Soft per-auth concurrency ceiling used by SessionBindingAdvisor (CPA v8.1.29+ Schema v14+).
       max_in_flight_per_auth: 2
 
       # Spread newly created sessions across distinct credentials within this window (seconds).
       session_spread_window_sec: 120
 
-      # Prefer credentials that have their own non-shared proxy_url and unique user_agent.
+      # Prefer credentials that have their own non-shared proxy_url route.
       prefer_isolated_proxy_auths: true
+
+      # Leave false (default) when using CPA's native oauth.providers.antigravity.user-agent-platform.
+      # Set true only if you require explicit per-auth user_agent overrides inside each auth JSON.
+      require_per_auth_user_agent: false

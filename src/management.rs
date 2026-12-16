@@ -19,20 +19,14 @@ const ROUTE_PROFILES_APPLY: &str = "/agy-bridge/profiles/apply";
 const ROUTE_RECOMMENDED_CONFIG: &str = "/agy-bridge/recommended-config";
 const RESOURCE_STATUS: &str = "/status";
 
-/// Official Antigravity Hub client User-Agent profiles using verified CPA v8.1.29 `(version, cl)` pairs.
+/// Official Antigravity Hub client User-Agent profiles using verified CPA v8.1.28+ `(version, cl)` floor (`2.40.0`).
 pub const MACHINE_USER_AGENT_PROFILES: &[&str] = &[
-    "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)",
     "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=amd64; cl=1042482837)",
+    "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)",
     "antigravity/hub/2.40.0 (aidev_client; os_type=linux; arch=amd64; cl=1042482837)",
     "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=amd64; cl=1042482837)",
     "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=arm64; cl=1042482837)",
     "antigravity/hub/2.40.0 (aidev_client; os_type=linux; arch=arm64; cl=1042482837)",
-    "antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64; cl=1038497264)",
-    "antigravity/hub/2.39.0 (aidev_client; os_type=windows; arch=amd64; cl=1038497264)",
-    "antigravity/hub/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=1038497264)",
-    "antigravity/hub/2.38.0 (aidev_client; os_type=darwin; arch=arm64; cl=1035709027)",
-    "antigravity/hub/2.38.0 (aidev_client; os_type=windows; arch=amd64; cl=1035709027)",
-    "antigravity/hub/2.38.0 (aidev_client; os_type=linux; arch=amd64; cl=1035709027)",
 ];
 
 pub fn register_management() -> ManagementRegistrationResponse {
@@ -116,7 +110,7 @@ fn handle_status(
     advisor: &mut AdvisorState,
     negotiated_schema: u32,
 ) -> ManagementResponse {
-    let profiles = advisor.refresh_isolation_profiles(true);
+    let profiles = advisor.refresh_isolation_profiles(true, cfg.require_per_auth_user_agent);
     let now = std::time::Instant::now();
 
     let mut isolated_count = 0usize;
