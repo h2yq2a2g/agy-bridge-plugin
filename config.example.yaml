@@ -9,8 +9,17 @@ routing:
   session-affinity-ttl: "90m"
   session-affinity-subagents: false
   session-affinity-rebind-on: "quota"
+  cooldown:
+    disable-cooling: false
+    save-cooldown-status: true
+  retry:
+    request-retry: 3
+    max-retry-credentials: 3
+    max-retry-interval: 30
 
-# 2. Native Antigravity Hub client parity & safe OAuth refresh behavior
+# 2. Native Antigravity Hub client parity & fleet safety (200-500+ accounts)
+#    Ensure each auth JSON file has a unique validated `proxy_url` and NO stale static `user_agent`,
+#    then restart CPA after bulk-editing auth JSON files on disk.
 oauth:
   providers:
     antigravity:
@@ -18,6 +27,8 @@ oauth:
       # Keep proactive so /v1beta/models populates immediately on startup/reload (lazy defers catalog until first chat request).
       refresh-mode: proactive
       skip-refresh-on-tos-violation: true
+      # Fleet circuit breaker: pause the entire Antigravity pool immediately on the first TOS_VIOLATION.
+      tos-pause-window: "6h"
       strict-hub-envelope: true
       connection-pool:
         enabled: true

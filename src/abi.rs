@@ -37,7 +37,6 @@ pub const METHOD_MANAGEMENT_HANDLE: &str = "management.handle";
 pub const METHOD_HOST_LOG: &str = "host.log";
 pub const METHOD_HOST_AUTH_LIST: &str = "host.auth.list";
 pub const METHOD_HOST_AUTH_GET: &str = "host.auth.get";
-pub const METHOD_HOST_AUTH_SAVE: &str = "host.auth.save";
 pub const METHOD_HOST_AUTH_MODELS: &str = "host.auth.models";
 
 pub const STREAM_CHUNK_HEADER_INIT_INDEX: i32 = -1;
@@ -753,6 +752,14 @@ pub struct HostAuthFileEntry {
     pub auth_index: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub modtime: String,
+    #[serde(default)]
+    pub runtime_only: bool,
     #[serde(rename = "type", default)]
     pub auth_type: String,
     #[serde(default)]
@@ -792,20 +799,6 @@ pub struct HostAuthGetResponse {
     pub path: String,
     #[serde(default)]
     pub json: Value,
-}
-
-#[derive(Debug, Serialize)]
-pub struct HostAuthSaveRequest<'a> {
-    pub name: &'a str,
-    pub json: &'a Value,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct HostAuthSaveResponse {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub path: String,
 }
 
 #[derive(Debug, Default, Serialize)]

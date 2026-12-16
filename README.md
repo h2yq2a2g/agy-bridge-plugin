@@ -19,13 +19,13 @@ Native **CLIProxyAPI (v8.1.29+, Plugin Schema v15)** dynamic-library plugin writ
      - Warm session hits stay 100% native inside CPA (`session-affinity` + `session-affinity-subagents`) with zero RPC overhead.
      - When assigning a *new* or *replacement* Antigravity session binding, the advisor spreads sessions across distinct credentials, respects per-auth soft concurrency (`max_in_flight_per_auth`), avoids credentials with recent upstream 429/403/5xx errors, and prioritizes credentials with dedicated non-shared `proxy_url` + unique `user_agent`.
 
-4. **Per-Auth Machine Profile Provisioner & Isolation Audit (Management API)**
-   - CPA already isolates TCP/TLS connection pools per auth (`proxy_url` + `auth.ID`) and resolves per-credential `user_agent` from each auth JSON file.
-   - `GET /v0/management/agy-bridge/status` audits every credential for missing/shared `proxy_url` (with credentials redacted) and missing/duplicate `user_agent`, plus live in-flight & binding stats.
-   - `POST /v0/management/agy-bridge/profiles/apply` updates explicit per-auth `proxy_url` and/or `user_agent` overrides (or deterministically assigns default Antigravity Hub OS/arch `user_agent` profiles when `"assign_default_user_agents": true` is requested) directly into auth `.json` files via CPA `host.auth.get` / `host.auth.save` without touching OAuth tokens. Set a `user_agents` entry to `""`/`"default"`/`"none"` to clear an override and delegate back to CPA's native `user-agent-platform` auto-updater.
+4. **Read-Only Multi-Auth Isolation Audit (Management API)**
+   - CPA isolates TCP/TLS connection pools per auth (`proxy_url` + `auth.ID`) and resolves platform `user_agent` via `oauth.providers.antigravity.user-agent-platform`.
+   - `GET /v0/management/agy-bridge/status` (pass `?refresh=1` to force a rescan) performs a strictly read-only incremental audit of every credential for missing, malformed (`<invalid-proxy-url>`), or shared `proxy_url` (with credentials unconditionally masked), stale per-file `user_agent` overrides, plus live in-flight & binding stats.
    - `GET /v0/management/agy-bridge/recommended-config` returns the optimal `config.yaml` snippet for CPA `v8.1.29+`.
+   - The plugin **never** writes auth files or calls `host.auth.save`: always assign `"proxy_url"` directly in your auth `.json` files and restart CPA so in-memory `auth.ProxyURL` is loaded cleanly.
 
-> **Important note on multi-account isolation:** No plugin can guarantee 100% immunity against upstream server-side heuristics if multiple credentials egress from the same IP address or violate provider terms. For strong per-machine isolation, pair this plugin with a **distinct residential/ISP `proxy_url` per credential**, pinned `user_agent` profiles (`profiles/apply`), and CPA's native `session-affinity` + `session-affinity-subagents`.
+> **Important note on multi-account isolation:** No plugin can guarantee 100% immunity against upstream server-side heuristics if multiple credentials egress from the same IP address or violate provider terms. For strong per-machine isolation across 200–500+ accounts, assign a **distinct, validated `proxy_url` directly in each auth JSON file** (followed by CPA restart), leave per-file `user_agent` unset to delegate to CPA's native `user-agent-platform` auto-updater, enable `tos-pause-window`, and keep CPA's native `session-affinity` enabled.
 
 ## Quick Start
 
@@ -73,30 +73,13 @@ plugins:
       prefer_isolated_proxy_auths: true
 ```
 
-### 3. Audit & Provision Per-Auth Machine Profiles
+### 3. Audit Isolation Status
 
-Check isolation status:
+Check isolation status (pass `?refresh=1` to force re-reading changed files):
 
 ```bash
 curl -H "Authorization: Bearer <CPA_MANAGEMENT_KEY>" \
   http://127.0.0.1:8317/v0/management/agy-bridge/status
-```
-
-Preview (`dry_run: true`) or apply distinct `user_agent` + per-auth `proxy_url` profiles:
-
-```bash
-curl -X POST \
-  -H "Authorization: Bearer <CPA_MANAGEMENT_KEY>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "dry_run": false,
-    "provider": "antigravity",
-    "proxies": {
-      "antigravity-account1.json": "socks5h://user:pass@proxy1.example:1080",
-      "antigravity-account2.json": "socks5h://user:pass@proxy2.example:1080"
-    }
-  }' \
-  http://127.0.0.1:8317/v0/management/agy-bridge/profiles/apply
 ```
 
 ## License

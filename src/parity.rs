@@ -40,16 +40,18 @@ pub fn intercept_request_before(req: &RequestInterceptRequest) -> RequestInterce
         clear_headers.push("X-Parent-Session-Id".to_string());
     }
 
-    // Strip all agy-bridge diagnostic headers (`X-Agy-Bridge-*`, including empty values)
+    // Strip all agy-bridge diagnostic headers (`X-Agy-Bridge` and `X-Agy-Bridge-*`, including empty values)
     // so upstream Google/Cloud Code servers never see bridge-internal headers.
+    const BRIDGE_HEADER_EXACT: &str = "x-agy-bridge";
     const BRIDGE_HEADER_PREFIX: &str = "x-agy-bridge-";
     if let Some(map) = headers {
         for key in map.keys() {
-            if key.len() >= BRIDGE_HEADER_PREFIX.len()
-                && key
-                    .get(..BRIDGE_HEADER_PREFIX.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(BRIDGE_HEADER_PREFIX))
-            {
+            let is_bridge_header = key.eq_ignore_ascii_case(BRIDGE_HEADER_EXACT)
+                || (key.len() >= BRIDGE_HEADER_PREFIX.len()
+                    && key
+                        .get(..BRIDGE_HEADER_PREFIX.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(BRIDGE_HEADER_PREFIX)));
+            if is_bridge_header {
                 clear_headers.push(key.clone());
             }
         }
@@ -157,21 +159,77 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+fn count_bytes(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        if &haystack[i..i + needle.len()] == needle {
+            count += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 fn contains_internal_usage_key(bytes: &[u8]) -> bool {
     contains_bytes(bytes, b"cpaUsageMetadata") || contains_bytes(bytes, b"cpa_usage_metadata")
 }
 
-fn might_need_model_version(bytes: &[u8]) -> bool {
-    if !contains_bytes(bytes, b"\"candidates\"") {
+fn has_null_or_blank_model_version(bytes: &[u8]) -> bool {
+    const KEY: &[u8] = b"\"modelVersion\"";
+    if bytes.len() < KEY.len() {
         return false;
     }
-    if !contains_bytes(bytes, b"\"modelVersion\"") {
+    let mut i = 0usize;
+    let limit = bytes.len() - KEY.len();
+    while i <= limit {
+        if &bytes[i..i + KEY.len()] == KEY {
+            let mut j = i + KEY.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"null") {
+                    return true;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        return true;
+                    }
+                }
+            }
+            i += KEY.len();
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn might_need_model_version(bytes: &[u8]) -> bool {
+    let candidates_count = count_bytes(bytes, b"\"candidates\"");
+    if candidates_count == 0 {
+        return false;
+    }
+    let model_version_count = count_bytes(bytes, b"\"modelVersion\"");
+    if model_version_count < candidates_count {
         return true;
     }
-    contains_bytes(bytes, b"\"modelVersion\":null")
-        || contains_bytes(bytes, b"\"modelVersion\": null")
-        || contains_bytes(bytes, b"\"modelVersion\":\"\"")
-        || contains_bytes(bytes, b"\"modelVersion\": \"\"")
+    has_null_or_blank_model_version(bytes)
 }
 
 fn effective_model_version(model: &str, requested_model: &str) -> Option<String> {

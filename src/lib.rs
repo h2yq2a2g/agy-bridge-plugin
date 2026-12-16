@@ -7,11 +7,13 @@ pub mod config;
 pub mod management;
 pub mod parity;
 
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -28,30 +30,54 @@ use crate::abi::{
     is_agy_bridge_request, ok_envelope_bytes, write_buffer,
 };
 use crate::advisor::{
-    AdvisorState, fetch_live_isolation_profiles, has_multiple_antigravity_candidates,
+    AdvisorState, AuthIsolationProfile, CachedAuthFileMeta, build_profile_map,
+    fetch_live_isolation_profiles_incremental, has_multiple_antigravity_candidates,
 };
+use crate::catalog::AllowedModelsCache;
 use crate::config::{
     PLUGIN_NAME, PLUGIN_VERSION, PluginConfig, build_registration, negotiate_schema_version,
 };
 
 const EMPTY_OK_ENVELOPE: &[u8] = br#"{"ok":true,"result":{}}"#;
+const COLD_START_REFRESH_WAIT: Duration = Duration::from_millis(2_000);
+const TRACKED_BRIDGE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_TRACKED_BRIDGE_REQUESTS: usize = 16_384;
 
-struct AtomicFlagReset<'a>(&'a AtomicBool);
+#[derive(Default)]
+struct RefreshCoordinator {
+    in_flight: bool,
+    file_meta: HashMap<String, CachedAuthFileMeta>,
+}
 
-impl Drop for AtomicFlagReset<'_> {
+struct RefreshGuard<'a> {
+    lock: &'a Mutex<RefreshCoordinator>,
+    condvar: &'a Condvar,
+    updated_meta: Option<HashMap<String, CachedAuthFileMeta>>,
+}
+
+impl Drop for RefreshGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(meta) = self.updated_meta.take() {
+            guard.file_meta = meta;
+        }
+        guard.in_flight = false;
+        self.condvar.notify_all();
     }
 }
 
-/// Lock-partitioned plugin runtime designed for high-concurrency multi-stream workloads:
+/// Lock-partitioned plugin runtime designed for 200–500+ account, high-concurrency workloads:
 /// - `config` uses an `RwLock<Arc<PluginConfig>>` so 50–200+ concurrent SSE streams read lock-free in parallel.
-/// - `negotiated_schema` and `isolation_refresh_in_flight` are lock-free atomics.
+/// - `tracked_bridge_requests` uses its own `RwLock` completely decoupled from `advisor`, eliminating SSE hot-path contention even when `only_agy_bridge_clients: true`.
+/// - `allowed_models_cache` caches `host.auth.models` with fail-closed fallback.
+/// - `isolation_refresh` coordinates single-flight incremental `(path, size, modtime)` refreshes with bounded cold-start `Condvar` wait and O(1) map swap outside the advisor lock.
 /// - `advisor` is locked only for sub-microsecond in-memory updates and NEVER across host RPC I/O.
 pub struct PluginRuntime {
     config: RwLock<Arc<PluginConfig>>,
     negotiated_schema: AtomicU32,
-    isolation_refresh_in_flight: AtomicBool,
+    tracked_bridge_requests: RwLock<HashMap<String, Instant>>,
+    allowed_models_cache: RwLock<AllowedModelsCache>,
+    isolation_refresh: (Mutex<RefreshCoordinator>, Condvar),
     advisor: Mutex<AdvisorState>,
 }
 
@@ -60,7 +86,9 @@ impl Default for PluginRuntime {
         Self {
             config: RwLock::new(Arc::new(PluginConfig::default())),
             negotiated_schema: AtomicU32::new(0),
-            isolation_refresh_in_flight: AtomicBool::new(false),
+            tracked_bridge_requests: RwLock::new(HashMap::new()),
+            allowed_models_cache: RwLock::new(AllowedModelsCache::default()),
+            isolation_refresh: (Mutex::new(RefreshCoordinator::default()), Condvar::new()),
             advisor: Mutex::new(AdvisorState::default()),
         }
     }
@@ -79,6 +107,11 @@ impl PluginRuntime {
             Ok(mut guard) => *guard = Arc::new(cfg),
             Err(poisoned) => *poisoned.into_inner() = Arc::new(cfg),
         }
+        let mut models_cache = self
+            .allowed_models_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        models_cache.invalidate();
     }
 
     pub fn negotiated_schema(&self) -> u32 {
@@ -92,39 +125,170 @@ impl PluginRuntime {
         }
     }
 
+    pub fn mark_bridge_request(&self, request_id: &str) {
+        if request_id.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self
+            .tracked_bridge_requests
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_TRACKED_BRIDGE_REQUESTS && !map.contains_key(request_id) {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < TRACKED_BRIDGE_TTL);
+            if map.len() >= MAX_TRACKED_BRIDGE_REQUESTS {
+                let drop_count = MAX_TRACKED_BRIDGE_REQUESTS / 8;
+                let mut entries: Vec<(String, Instant)> =
+                    map.iter().map(|(k, &ts)| (k.clone(), ts)).collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in entries.into_iter().take(drop_count) {
+                    map.remove(&k);
+                }
+            }
+        }
+        map.insert(request_id.to_string(), now);
+    }
+
+    pub fn is_tracked_bridge_request(&self, request_id: &str) -> bool {
+        if request_id.is_empty() {
+            return false;
+        }
+        let map = self
+            .tracked_bridge_requests
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        map.contains_key(request_id)
+    }
+
+    pub fn clear_bridge_request(&self, request_id: &str) {
+        if request_id.is_empty() {
+            return;
+        }
+        // Fast read check before taking write lock when the request was never tracked.
+        {
+            let map = self
+                .tracked_bridge_requests
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(request_id) {
+                return;
+            }
+        }
+        let mut map = self
+            .tracked_bridge_requests
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(request_id);
+    }
+
     fn refresh_isolation_cache_if_stale(&self, cfg: &PluginConfig) {
-        let (needs_refresh, start_gen) = self.with_advisor(|advisor| {
+        let (needs_refresh, is_cold, start_gen) = self.with_advisor(|advisor| {
             (
                 advisor.needs_isolation_refresh(),
+                !advisor.has_cached_isolation_profiles(),
                 advisor.isolation_cache_generation(),
             )
         });
         if !needs_refresh {
             return;
         }
-        // Single-flight guard: under 50+ concurrent new sessions, only one thread calls host RPCs.
-        if self
-            .isolation_refresh_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
+        let _ = self.run_single_flight_isolation_refresh(cfg, false, is_cold, start_gen);
+    }
+
+    pub fn refresh_isolation_profiles_for_status(
+        &self,
+        cfg: &PluginConfig,
+        force_refresh: bool,
+    ) -> Option<Vec<AuthIsolationProfile>> {
+        let (needs_refresh, is_cold, start_gen) = self.with_advisor(|advisor| {
+            (
+                advisor.needs_isolation_refresh(),
+                !advisor.has_cached_isolation_profiles(),
+                advisor.isolation_cache_generation(),
+            )
+        });
+        if !force_refresh && !needs_refresh && !is_cold {
+            return None;
         }
-        let _reset = AtomicFlagReset(&self.isolation_refresh_in_flight);
-        match fetch_live_isolation_profiles(cfg.require_per_auth_user_agent) {
+        self.run_single_flight_isolation_refresh(cfg, true, true, start_gen)
+    }
+
+    fn run_single_flight_isolation_refresh(
+        &self,
+        cfg: &PluginConfig,
+        include_non_active: bool,
+        wait_if_in_flight: bool,
+        start_gen: u64,
+    ) -> Option<Vec<AuthIsolationProfile>> {
+        let (lock, condvar) = &self.isolation_refresh;
+        let mut meta_snapshot = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.in_flight {
+                if wait_if_in_flight {
+                    let deadline = Instant::now() + COLD_START_REFRESH_WAIT;
+                    while guard.in_flight {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (next_guard, wait_res) = condvar
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        if wait_res.timed_out() {
+                            break;
+                        }
+                    }
+                }
+                return None;
+            }
+            guard.in_flight = true;
+            guard.file_meta.clone()
+        };
+
+        let mut refresh_guard = RefreshGuard {
+            lock,
+            condvar,
+            updated_meta: None,
+        };
+
+        match fetch_live_isolation_profiles_incremental(
+            cfg.require_per_auth_user_agent,
+            include_non_active,
+            &mut meta_snapshot,
+        ) {
             Ok(profiles) => {
-                self.with_advisor(|advisor| {
-                    let _ = advisor.store_isolation_profiles_if_gen(profiles, start_gen);
+                refresh_guard.updated_meta = Some(meta_snapshot);
+                // Build map outside advisor lock, swap in O(1), and drop the old map outside the lock.
+                let new_map = build_profile_map(profiles.clone());
+                let old_map = self.with_advisor(|advisor| {
+                    advisor.swap_isolation_profiles_if_gen(new_map, start_gen)
                 });
+                drop(old_map);
+                Some(profiles)
             }
             Err(_) => {
                 self.with_advisor(|advisor| advisor.record_isolation_refresh_failure(start_gen));
+                None
             }
         }
     }
 
     pub fn reset_for_shutdown(&self) {
         self.with_advisor(AdvisorState::reset);
+        self.tracked_bridge_requests
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.allowed_models_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate();
+        let (lock, condvar) = &self.isolation_refresh;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.file_meta.clear();
+        guard.in_flight = false;
+        condvar.notify_all();
     }
 }
 
@@ -306,8 +470,8 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Err(err) => return err,
             };
             let resp = parity::intercept_request_before(&req);
-            if !req.request_id.is_empty() {
-                rt.with_advisor(|advisor| advisor.record_request_before(&req));
+            if !req.request_id.is_empty() && is_agy_bridge_request(req.headers.as_ref()) {
+                rt.mark_bridge_request(&req.request_id);
             }
             ok_envelope_bytes(resp)
         }
@@ -317,6 +481,9 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
+            if !req.request_id.is_empty() && is_agy_bridge_request(req.headers.as_ref()) {
+                rt.mark_bridge_request(&req.request_id);
+            }
             rt.with_advisor(|advisor| advisor.record_request_after(&req));
             EMPTY_OK_ENVELOPE.to_vec()
         }
@@ -326,6 +493,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
+            rt.clear_bridge_request(&completion.request_id);
             rt.with_advisor(|advisor| advisor.record_request_complete(&completion));
             EMPTY_OK_ENVELOPE.to_vec()
         }
@@ -346,13 +514,18 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 && cfg.only_agy_bridge_clients
                 && !is_agy_bridge_request(req.request_headers.as_ref())
             {
-                rt.with_advisor(|advisor| advisor.is_tracked_agy_bridge(&req.request_id))
+                rt.is_tracked_bridge_request(&req.request_id)
             } else {
                 false
             };
 
             let maybe_resp = if is_model_list {
-                catalog::rewrite_model_list_response(&req, &cfg, tracked)
+                catalog::rewrite_model_list_response(
+                    &req,
+                    &cfg,
+                    tracked,
+                    &rt.allowed_models_cache,
+                )
             } else if is_execution {
                 parity::intercept_execution_response(&req, &cfg, tracked)
             } else {
@@ -371,11 +544,12 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Err(err) => return err,
             };
             let cfg = rt.config_snapshot();
-            // Zero advisor-mutex contention on the SSE hot path by default (only_agy_bridge_clients == false).
+            // Zero advisor-mutex contention on the SSE hot path even when only_agy_bridge_clients == true
+            // because `tracked_bridge_requests` has its own shared RwLock.
             let tracked = if cfg.only_agy_bridge_clients
                 && !is_agy_bridge_request(req.request_headers.as_ref())
             {
-                rt.with_advisor(|advisor| advisor.is_tracked_agy_bridge(&req.request_id))
+                rt.is_tracked_bridge_request(&req.request_id)
             } else {
                 false
             };
@@ -394,7 +568,11 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             if cfg.prefer_isolated_proxy_auths && has_multiple_antigravity_candidates(&req) {
                 rt.refresh_isolation_cache_if_stale(&cfg);
             }
-            let resp = rt.with_advisor(|advisor| advisor.pick_session_binding(&req, &cfg));
+            let (resp, maybe_warn) =
+                rt.with_advisor(|advisor| advisor.pick_session_binding(&req, &cfg));
+            if let Some(warn_msg) = maybe_warn {
+                host_log("warn", &warn_msg, None, None);
+            }
             ok_envelope_bytes(resp)
         }
 
@@ -448,9 +626,8 @@ fn decode_or_default<T: for<'de> serde::Deserialize<'de> + Default>(
 fn looks_like_model_list(body: &[u8]) -> bool {
     let prefix_len = body.len().min(512);
     let prefix = &body[..prefix_len];
-    prefix
-        .windows(b"\"models\"".len())
-        .any(|w| w == b"\"models\"")
+    let has = |needle: &[u8]| prefix.windows(needle.len()).any(|w| w == needle);
+    has(b"\"models\"") || has(b"\"name\":\"models/") || has(b"\"name\": \"models/")
 }
 
 #[cfg(test)]
@@ -632,7 +809,7 @@ mod tests {
         let cleared = env["result"]["ClearHeaders"].as_array().expect("cleared");
         assert!(cleared.iter().any(|v| v == "X-Parent-Session-Id"));
         assert!(cleared.iter().any(|v| v == "X-Agy-Bridge-Client"));
-        assert!(rt.with_advisor(|a| a.is_tracked_agy_bridge("req-1")));
+        assert!(rt.is_tracked_bridge_request("req-1"));
     }
 
     #[test]
@@ -703,7 +880,9 @@ mod tests {
                     unavailable: false,
                     priority: 0,
                     has_proxy: false,
+                    proxy_invalid: false,
                     proxy_host: String::new(),
+                    proxy_shared_count: 0,
                     proxy_shared_with: Vec::new(),
                     user_agent: String::new(),
                     user_agent_unique: false,
@@ -721,7 +900,9 @@ mod tests {
                     unavailable: false,
                     priority: 0,
                     has_proxy: true,
+                    proxy_invalid: false,
                     proxy_host: "socks5://1.2.3.4:1080".to_string(),
+                    proxy_shared_count: 0,
                     proxy_shared_with: Vec::new(),
                     user_agent: "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)".to_string(),
                     user_agent_unique: true,
@@ -739,7 +920,9 @@ mod tests {
                     unavailable: false,
                     priority: 0,
                     has_proxy: true,
+                    proxy_invalid: false,
                     proxy_host: "socks5://5.6.7.8:1080".to_string(),
+                    proxy_shared_count: 0,
                     proxy_shared_with: Vec::new(),
                     user_agent: "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=amd64; cl=1042482837)".to_string(),
                     user_agent_unique: true,
@@ -801,20 +984,50 @@ mod tests {
 
     #[test]
     fn isolation_audit_detects_shared_proxies_and_redacts_credentials() {
+        use crate::advisor::proxy_route_key;
+
+        // Unconditional username masking prevents short token-as-username leaks:
         assert_eq!(
             redact_proxy_host("socks5://alice:secret@10.0.0.1:1080"),
-            "socks5://alice@10.0.0.1:1080"
+            "socks5://al***@10.0.0.1:1080"
+        );
+        assert_eq!(
+            redact_proxy_host("socks5://w38:secret@10.0.0.1:1080"),
+            "socks5://***@10.0.0.1:1080"
         );
         assert_eq!(
             redact_proxy_host("http://10.0.0.1:8080"),
             "http://10.0.0.1:8080"
         );
         assert_eq!(
-            redact_proxy_host("http://super_secret_api_token_12345:pw@proxy.example.com:8080"),
-            "http://sup***@proxy.example.com:8080"
+            redact_proxy_host("http://super_secret_api_token_12345:pw@PROXY.EXAMPLE.COM:8080"),
+            "http://su***@proxy.example.com:8080"
         );
         assert!(is_valid_proxy_setting("socks5h://u:p@1.2.3.4:1080"));
         assert!(!is_valid_proxy_setting("ftp://1.2.3.4:21"));
+        // Portless SOCKS5 and port 0 fail open in CPA -> must be rejected as invalid!
+        assert!(!is_valid_proxy_setting("socks5://1.2.3.4"));
+        assert!(!is_valid_proxy_setting("socks5h://u:p@1.2.3.4"));
+        assert!(!is_valid_proxy_setting("http://1.2.3.4:0"));
+        assert!(!is_valid_proxy_setting("socks5://01.2.3.4:1080"));
+        assert!(!is_valid_proxy_setting("socks5://127.1:1080"));
+        assert_eq!(redact_proxy_host("socks5://1.2.3.4"), "<invalid-proxy-url>");
+
+        // Canonical proxy_route_key unifies socks5/socks5h, default ports, trailing dots, IPv6-mapped IPv4, case:
+        assert_eq!(
+            proxy_route_key("socks5://User1:p1@1.2.3.4:1080"),
+            proxy_route_key("socks5h://user1:p2@[::ffff:1.2.3.4]:1080")
+        );
+        assert_eq!(
+            proxy_route_key("http://proxy.example.com.:80"),
+            proxy_route_key("http://PROXY.EXAMPLE.COM")
+        );
+        // Sticky proxies with `%3A` inside username when a real password exists remain distinct:
+        assert_ne!(
+            proxy_route_key("http://cust%3Asess1:pw@proxy.example.com:8080"),
+            proxy_route_key("http://cust%3Asess2:pw@proxy.example.com:8080")
+        );
+
         // Malformed URLs, `#` fragment password confusion, `%3A` encoded credentials, and queries never leak secrets:
         assert_eq!(
             redact_proxy_host("http://alice:54321#abc@proxy.example.com:8080"),
@@ -835,11 +1048,11 @@ mod tests {
         );
         assert_eq!(
             redact_proxy_host("socks5://alice%3Asupersecretpw@10.0.0.1:1080"),
-            "socks5://alice@10.0.0.1:1080"
+            "socks5://al***@10.0.0.1:1080"
         );
         assert_eq!(
-            redact_proxy_host("socks5://alice%253Asupersecretpw@10.0.0.1:1080"),
-            "socks5://alice@10.0.0.1:1080"
+            redact_proxy_host("socks5://alice%2525253Asupersecretpw@10.0.0.1:1080"),
+            "socks5://al***@10.0.0.1:1080"
         );
         assert_eq!(
             redact_proxy_host("socks5://alice%3Apw@proxy%3Asecret:1080"),
@@ -893,7 +1106,7 @@ mod tests {
                 "user_agent": "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
             })),
             "idx-b" => Some(json!({
-                "proxy_url": "http://shared_user:p2@9.9.9.9:8080",
+                "proxy_url": "http://SHARED_USER:p2@9.9.9.9:8080",
                 "user_agent": "antigravity/hub/2.40.0 (aidev_client; os_type=windows; arch=amd64; cl=1042482837)"
             })),
             // c and d share a multi-exit SOCKS5 gateway host but have distinct routing usernames (w38 vs w41)
@@ -902,7 +1115,7 @@ mod tests {
                 "user_agent": "antigravity/hub/2.40.0 (aidev_client; os_type=linux; arch=amd64; cl=1042482837)"
             })),
             "idx-d" => Some(json!({
-                "proxy_url": "socks5://w41:secret2@192.168.1.120:1080",
+                "proxy_url": "socks5h://w41:secret2@192.168.1.120:1080",
                 "user_agent": ""
             })),
             _ => None,
@@ -912,16 +1125,17 @@ mod tests {
         let profiles =
             build_isolation_profiles_from_entries(&entries, false, fetch).expect("audit");
 
-        assert_eq!(profiles[0].proxy_host, "http://shared_user@9.9.9.9:8080");
+        assert_eq!(profiles[0].proxy_host, "http://sh***@9.9.9.9:8080");
         assert_eq!(profiles[0].isolation_status, "shared_proxy");
+        assert_eq!(profiles[0].proxy_shared_count, 1);
         assert_eq!(profiles[0].proxy_shared_with, vec!["b.json"]);
         assert!(profiles[0].user_agent_unique);
 
-        assert_eq!(profiles[2].proxy_host, "socks5://w38@192.168.1.120:1080");
+        assert_eq!(profiles[2].proxy_host, "socks5://***@192.168.1.120:1080");
         assert!(profiles[2].proxy_shared_with.is_empty());
         assert_eq!(profiles[2].isolation_status, "isolated");
 
-        assert_eq!(profiles[3].proxy_host, "socks5://w41@192.168.1.120:1080");
+        assert_eq!(profiles[3].proxy_host, "socks5h://***@192.168.1.120:1080");
         assert!(profiles[3].proxy_shared_with.is_empty());
         assert_eq!(profiles[3].isolation_status, "isolated");
 
@@ -1051,11 +1265,23 @@ mod tests {
             b"{}",
         ));
         assert_eq!(reg["ok"], true);
-        assert_eq!(reg["result"]["routes"].as_array().expect("routes").len(), 3);
+        assert_eq!(reg["result"]["routes"].as_array().expect("routes").len(), 2);
         assert_eq!(
             reg["result"]["resources"].as_array().expect("resources").len(),
             1
         );
+
+        // `profiles/apply` was removed so the plugin is strictly read-only toward CPA auth files.
+        let apply_req = json!({
+            "Method": "POST",
+            "Path": "/v0/management/agy-bridge/profiles/apply"
+        });
+        let apply_env = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_MANAGEMENT_HANDLE,
+            &serde_json::to_vec(&apply_req).expect("encode"),
+        ));
+        assert_eq!(apply_env["result"]["StatusCode"], 404);
 
         let rec_req = json!({
             "Method": "GET",
@@ -1322,7 +1548,7 @@ mod tests {
             METHOD_REQUEST_INTERCEPT_BEFORE,
             &serde_json::to_vec(&before2).expect("encode"),
         );
-        assert!(rt.with_advisor(|a| a.is_tracked_agy_bridge("req-retry")));
+        assert!(rt.is_tracked_bridge_request("req-retry"));
         assert_eq!(rt.with_advisor(|a| a.auth_stats["auth-1"].in_flight), 1);
 
         // 2. Empty RequestID on `after` must NOT leak in_flight.
@@ -1405,6 +1631,7 @@ mod tests {
     fn request_before_strips_all_x_agy_bridge_headers_including_empty() {
         let rt = PluginRuntime::default();
         let mut headers = HeaderMap::new();
+        headers.insert("X-Agy-Bridge".to_string(), vec!["1".to_string()]);
         headers.insert("x-agy-bridge-custom".to_string(), vec!["".to_string()]);
         headers.insert(
             "X-Agy-Bridge-Version".to_string(),
@@ -1427,6 +1654,7 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
+        assert!(cleared.contains("X-Agy-Bridge"));
         assert!(cleared.contains("x-agy-bridge-custom"));
         assert!(cleared.contains("X-Agy-Bridge-Version"));
         assert!(cleared.contains("X-Agy-Bridge-Client"));
@@ -1582,15 +1810,247 @@ mod tests {
     }
 
     #[test]
-    fn user_agent_validation_rejects_header_injection_and_allows_clear_sentinels() {
-        use crate::management::is_valid_user_agent_setting;
-        assert!(is_valid_user_agent_setting(""));
-        assert!(is_valid_user_agent_setting("none"));
-        assert!(is_valid_user_agent_setting("default"));
-        assert!(is_valid_user_agent_setting(
-            "antigravity/hub/2.41.1 (aidev_client; os_type=windows; arch=amd64; cl=1044616450)"
+    fn lexical_isolation_tiering_never_falls_back_to_missing_invalid_or_shared_proxy() {
+        let rt = PluginRuntime::default();
+        rt.set_config(PluginConfig {
+            session_spread_window_sec: 600,
+            max_in_flight_per_auth: 1,
+            prefer_isolated_proxy_auths: true,
+            ..PluginConfig::default()
+        });
+        let make_profile = |id: &str, has_proxy: bool, proxy_invalid: bool, shared: usize, status: &str| {
+            AuthIsolationProfile {
+                id: id.to_string(),
+                auth_index: id.to_string(),
+                name: format!("{id}.json"),
+                provider: "antigravity".to_string(),
+                label: String::new(),
+                email: String::new(),
+                status: "active".to_string(),
+                disabled: false,
+                unavailable: false,
+                priority: 0,
+                has_proxy,
+                proxy_invalid,
+                proxy_host: String::new(),
+                proxy_shared_count: shared,
+                proxy_shared_with: Vec::new(),
+                user_agent: String::new(),
+                user_agent_unique: false,
+                isolation_status: status.to_string(),
+            }
+        };
+        rt.with_advisor(|advisor| {
+            advisor.set_isolation_profiles_for_test(vec![
+                make_profile("auth-missing", false, false, 0, "missing_proxy"),
+                make_profile("auth-invalid", false, true, 0, "invalid_proxy"),
+                make_profile("auth-shared", true, false, 3, "shared_proxy"),
+                make_profile("auth-isolated", true, false, 0, "isolated"),
+            ]);
+        });
+
+        // Even when `auth-isolated` has in_flight=2 + a recent 429 + was just bound,
+        // it MUST still beat missing_proxy, invalid_proxy, and shared_proxy!
+        for i in 0..2 {
+            let after = json!({
+                "RequestID": format!("iso-req-{i}"),
+                "Metadata": { "selected_auth_id": "auth-isolated" }
+            });
+            let _ = dispatch_with_runtime(
+                &rt,
+                METHOD_REQUEST_INTERCEPT_AFTER,
+                &serde_json::to_vec(&after).expect("encode"),
+            );
+        }
+        let fail_usage = json!({
+            "AuthID": "auth-isolated",
+            "Failed": true,
+            "Failure": { "StatusCode": 429 }
+        });
+        let _ = dispatch_with_runtime(
+            &rt,
+            METHOD_USAGE_HANDLE,
+            &serde_json::to_vec(&fail_usage).expect("encode"),
+        );
+
+        let pick = json!({
+            "Candidates": [
+                { "ID": "auth-missing", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "auth-invalid", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "auth-shared", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "auth-isolated", "Provider": "antigravity", "Priority": 0 }
+            ]
+        });
+        let env = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_SCHEDULER_PICK,
+            &serde_json::to_vec(&pick).expect("encode"),
         ));
-        assert!(!is_valid_user_agent_setting("bad\r\nX-Injected: 1"));
-        assert!(!is_valid_user_agent_setting(&"a".repeat(257)));
+        assert_eq!(env["result"]["Handled"], true);
+        assert_eq!(env["result"]["AuthID"], "auth-isolated");
+
+        // Bounded spread penalty check: with 600s spread window, a recently bound healthy isolated auth
+        // MUST still beat an isolated auth that just suffered a 401/407 failure!
+        rt.with_advisor(|advisor| {
+            advisor.set_isolation_profiles_for_test(vec![
+                make_profile("iso-a", true, false, 0, "isolated"),
+                make_profile("iso-b", true, false, 0, "isolated"),
+            ]);
+        });
+        let fail_407 = json!({
+            "AuthID": "iso-b",
+            "Failed": true,
+            "Failure": { "StatusCode": 407 }
+        });
+        let _ = dispatch_with_runtime(
+            &rt,
+            METHOD_USAGE_HANDLE,
+            &serde_json::to_vec(&fail_407).expect("encode"),
+        );
+        // Bind iso-a once, then pick again immediately with 600s spread window:
+        let pick_ab = json!({
+            "Candidates": [
+                { "ID": "iso-a", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "iso-b", "Provider": "antigravity", "Priority": 0 }
+            ]
+        });
+        let first = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_SCHEDULER_PICK,
+            &serde_json::to_vec(&pick_ab).expect("encode"),
+        ));
+        assert_eq!(first["result"]["AuthID"], "iso-a");
+        let second = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_SCHEDULER_PICK,
+            &serde_json::to_vec(&pick_ab).expect("encode"),
+        ));
+        // Spread penalty is bounded to [-3000, -2000], strictly above iso-b's -5000 (407 penalty):
+        assert_eq!(second["result"]["AuthID"], "iso-a");
+    }
+
+    #[test]
+    fn incremental_isolation_cache_skips_unchanged_files_and_retains_on_read_error() {
+        use crate::advisor::build_isolation_profiles_incremental;
+
+        let entries = vec![
+            HostAuthFileEntry {
+                id: "a.json".to_string(),
+                auth_index: "idx-a".to_string(),
+                name: "a.json".to_string(),
+                path: "/auths/a.json".to_string(),
+                size: 512,
+                modtime: "2026-12-17T00:00:00Z".to_string(),
+                provider: "antigravity".to_string(),
+                ..Default::default()
+            },
+            HostAuthFileEntry {
+                id: "disabled.json".to_string(),
+                auth_index: "idx-dis".to_string(),
+                name: "disabled.json".to_string(),
+                path: "/auths/disabled.json".to_string(),
+                size: 512,
+                modtime: "2026-12-17T00:00:00Z".to_string(),
+                provider: "antigravity".to_string(),
+                disabled: true,
+                ..Default::default()
+            },
+            HostAuthFileEntry {
+                id: "runtime.json".to_string(),
+                auth_index: "idx-rt".to_string(),
+                name: "runtime.json".to_string(),
+                provider: "antigravity".to_string(),
+                runtime_only: true,
+                ..Default::default()
+            },
+        ];
+
+        let mut cache = HashMap::new();
+        let mut fetch_calls = 0usize;
+        let mut errs = 0usize;
+
+        // Pass 1 (scheduler path, include_non_active = false): only idx-a should be fetched (1 RPC, not 3).
+        let p1 = build_isolation_profiles_incremental(
+            &entries,
+            false,
+            false,
+            &mut cache,
+            |idx| {
+                fetch_calls += 1;
+                assert_eq!(idx, "idx-a");
+                Ok(json!({ "proxy_url": "socks5://u1:pw@1.2.3.4:1080" }))
+            },
+            &mut errs,
+        );
+        assert_eq!(fetch_calls, 1);
+        assert_eq!(errs, 0);
+        assert_eq!(p1[0].isolation_status, "isolated");
+
+        // Pass 2 (steady state, unchanged path/size/modtime): 0 host.auth.get calls!
+        let p2 = build_isolation_profiles_incremental(
+            &entries,
+            false,
+            false,
+            &mut cache,
+            |_| {
+                fetch_calls += 1;
+                Ok(json!({}))
+            },
+            &mut errs,
+        );
+        assert_eq!(fetch_calls, 1);
+        assert_eq!(p2[0].isolation_status, "isolated");
+
+        // Pass 3 (modtime changed, transient read error): retains prior isolated proxy instead of downgrading!
+        let mut modified_entries = entries.clone();
+        modified_entries[0].modtime = "2026-12-17T00:01:00Z".to_string();
+        let p3 = build_isolation_profiles_incremental(
+            &modified_entries,
+            false,
+            false,
+            &mut cache,
+            |_| {
+                fetch_calls += 1;
+                Err("transient sharing violation".to_string())
+            },
+            &mut errs,
+        );
+        assert_eq!(fetch_calls, 2);
+        assert_eq!(errs, 1);
+        assert_eq!(p3[0].isolation_status, "isolated");
+        assert!(p3[0].has_proxy);
+    }
+
+    #[test]
+    fn multi_event_sse_backfills_missing_model_version_on_second_event_and_single_model_detected() {
+        assert!(looks_like_model_list(
+            br#"{"name":"models/gemini-3-flash","displayName":"Gemini 3 Flash"}"#
+        ));
+
+        let rt = PluginRuntime::default();
+        // Event 1 has modelVersion, Event 2 omits modelVersion -> must still backfill Event 2!
+        let multi_event = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}],\"modelVersion\":\"gemini-3-flash\"}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"b\"}]}}]}\n\n"
+        );
+        let req = json!({
+            "RequestID": "req-multi-mv",
+            "SourceFormat": "gemini",
+            "Model": "gemini-3-flash",
+            "ChunkIndex": 0,
+            "Body": BASE64.encode(multi_event.as_bytes()),
+        });
+        let env = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_RESPONSE_INTERCEPT_STREAM_CHUNK,
+            &serde_json::to_vec(&req).expect("encode"),
+        ));
+        let out = String::from_utf8(
+            BASE64
+                .decode(env["result"]["Body"].as_str().expect("body"))
+                .expect("b64"),
+        )
+        .expect("utf8");
+        assert_eq!(out.matches("\"modelVersion\":\"gemini-3-flash\"").count(), 2);
     }
 }

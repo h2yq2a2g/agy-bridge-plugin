@@ -1,14 +1,58 @@
 //! Google Gemini / Antigravity `/v1beta/models` catalog parity enrichment & filtering.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
 use crate::abi::{
-    HeaderMap, HostAuthModelsRequest, HostAuthModelsResponse, METHOD_HOST_AUTH_MODELS,
-    ResponseInterceptRequest, ResponseInterceptResponse, host_call_json, is_agy_bridge_request,
+    HostAuthModelsRequest, HostAuthModelsResponse, METHOD_HOST_AUTH_MODELS,
+    ResponseInterceptRequest, ResponseInterceptResponse, host_call_json, host_log,
+    is_agy_bridge_request,
 };
-use crate::config::{PLUGIN_NAME, PLUGIN_VERSION, PluginConfig};
+use crate::config::PluginConfig;
+
+const ALLOWED_MODELS_CACHE_TTL: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Default)]
+pub struct AllowedModelsCache {
+    providers: Vec<String>,
+    models: Option<Arc<HashSet<String>>>,
+    refreshed_at: Option<Instant>,
+}
+
+impl AllowedModelsCache {
+    pub fn invalidate(&mut self) {
+        self.providers.clear();
+        self.models = None;
+        self.refreshed_at = None;
+    }
+
+    pub fn fresh_for(&self, filter_providers: &[String]) -> Option<Arc<HashSet<String>>> {
+        if self.providers == filter_providers
+            && self
+                .refreshed_at
+                .is_some_and(|ts| ts.elapsed() < ALLOWED_MODELS_CACHE_TTL)
+        {
+            return self.models.as_ref().map(Arc::clone);
+        }
+        None
+    }
+
+    pub fn stale_for(&self, filter_providers: &[String]) -> Option<Arc<HashSet<String>>> {
+        if self.providers == filter_providers {
+            return self.models.as_ref().map(Arc::clone);
+        }
+        None
+    }
+
+    pub fn store(&mut self, filter_providers: &[String], models: Arc<HashSet<String>>) {
+        self.providers = filter_providers.to_vec();
+        self.models = Some(models);
+        self.refreshed_at = Some(Instant::now());
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ModelSpec {
@@ -458,15 +502,13 @@ fn is_excluded(model_id: &str, patterns: &[String]) -> bool {
 }
 
 /// Queries CPA `host.auth.models` to determine which model IDs belong to `filter_providers`.
-/// Returns `None` only when filtering is disabled or the host RPC fails.
-/// When the host RPC succeeds with zero matching models, returns `Some(empty)` (fail-closed)
-/// so models from disallowed providers never leak into `/v1beta/models`.
-fn resolve_allowed_provider_models(filter_providers: &[String]) -> Option<HashSet<String>> {
-    if filter_providers.is_empty() {
-        return None;
-    }
+/// Returns `Ok(allowed_models)` when the host RPC succeeds, or `Err(msg)` on RPC failure
+/// so the caller can fall back to last-known-good cache or fail closed with an empty set.
+pub fn fetch_allowed_provider_models(
+    filter_providers: &[String],
+) -> Result<HashSet<String>, String> {
     let resp: HostAuthModelsResponse =
-        host_call_json(METHOD_HOST_AUTH_MODELS, &HostAuthModelsRequest::default()).ok()?;
+        host_call_json(METHOD_HOST_AUTH_MODELS, &HostAuthModelsRequest::default())?;
     let allowed_providers: HashSet<&str> = filter_providers.iter().map(String::as_str).collect();
     let mut allowed_models = HashSet::new();
     for cred in resp.credentials {
@@ -480,7 +522,44 @@ fn resolve_allowed_provider_models(filter_providers: &[String]) -> Option<HashSe
             }
         }
     }
-    Some(allowed_models)
+    Ok(allowed_models)
+}
+
+pub fn resolve_allowed_provider_models_cached(
+    cache: &std::sync::RwLock<AllowedModelsCache>,
+    filter_providers: &[String],
+) -> Option<Arc<HashSet<String>>> {
+    if filter_providers.is_empty() {
+        return None;
+    }
+    {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.fresh_for(filter_providers) {
+            return Some(hit);
+        }
+    }
+    match fetch_allowed_provider_models(filter_providers) {
+        Ok(models) => {
+            let arc = Arc::new(models);
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            guard.store(filter_providers, Arc::clone(&arc));
+            Some(arc)
+        }
+        Err(err) => {
+            host_log(
+                "warn",
+                &format!("host.auth.models failed while enforcing filter_providers; using fail-closed fallback: {err}"),
+                None,
+                None,
+            );
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(stale) = guard.stale_for(filter_providers) {
+                return Some(stale);
+            }
+            // Fail closed when filter_providers is configured and no prior snapshot exists.
+            Some(Arc::new(HashSet::new()))
+        }
+    }
 }
 
 fn is_missing_str(obj: &Map<String, Value>, key: &str) -> bool {
@@ -742,6 +821,7 @@ pub fn rewrite_model_list_response(
     req: &ResponseInterceptRequest,
     cfg: &PluginConfig,
     tracked_agy_bridge: bool,
+    allowed_models_cache: &std::sync::RwLock<AllowedModelsCache>,
 ) -> Option<ResponseInterceptResponse> {
     if !req.source_format.eq_ignore_ascii_case("gemini") {
         return None;
@@ -756,8 +836,9 @@ pub fn rewrite_model_list_response(
         return None;
     }
 
-    let allowed_models = resolve_allowed_provider_models(&cfg.filter_providers);
-    rewrite_model_list_bytes(&req.body, cfg, allowed_models.as_ref())
+    let allowed_models =
+        resolve_allowed_provider_models_cached(allowed_models_cache, &cfg.filter_providers);
+    rewrite_model_list_bytes(&req.body, cfg, allowed_models.as_deref())
 }
 
 pub fn rewrite_model_list_bytes(
@@ -813,13 +894,8 @@ pub fn rewrite_model_list_bytes(
     }
 
     let encoded = serde_json::to_vec(&root).ok()?;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "X-Agy-Bridge-Plugin".to_string(),
-        vec![format!("{PLUGIN_NAME}/{PLUGIN_VERSION}")],
-    );
     Some(ResponseInterceptResponse {
-        headers: Some(headers),
+        headers: None,
         body: Some(encoded),
         clear_headers: Vec::new(),
     })
