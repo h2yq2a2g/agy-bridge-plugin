@@ -1,0 +1,1099 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::{Value, json};
+
+use crate::abi::{
+    HeaderMap, HostAuthFileEntry, METHOD_MANAGEMENT_HANDLE, METHOD_MANAGEMENT_REGISTER,
+    METHOD_PLUGIN_REGISTER, METHOD_REQUEST_COMPLETE, METHOD_REQUEST_INTERCEPT_AFTER,
+    METHOD_REQUEST_INTERCEPT_BEFORE, METHOD_REQUEST_NORMALIZE, METHOD_RESPONSE_INTERCEPT_AFTER,
+    METHOD_SCHEDULER_PICK, METHOD_SESSION_BINDING_OUTCOME, METHOD_USAGE_HANDLE,
+};
+use crate::advisor::{
+    AuthIsolationProfile, build_isolation_profiles_incremental, proxy_route_key, redact_proxy_host,
+};
+use crate::catalog::{infer_thinking_support, rewrite_model_list_bytes};
+use crate::config::{PLUGIN_NAME, PluginConfig};
+use crate::{PluginRuntime, dispatch_with_runtime, looks_like_model_list};
+
+fn decode_envelope(raw: &[u8]) -> Value {
+    serde_json::from_slice(raw).expect("valid rpc envelope json")
+}
+
+fn make_profile(
+    id: &str,
+    provider: &str,
+    has_proxy: bool,
+    proxy_invalid: bool,
+    shared: usize,
+    status: &str,
+) -> AuthIsolationProfile {
+    AuthIsolationProfile {
+        id: id.to_string(),
+        auth_index: id.to_string(),
+        name: format!("{id}.json"),
+        provider: provider.to_string(),
+        label: String::new(),
+        email: String::new(),
+        status: "active".to_string(),
+        disabled: false,
+        unavailable: false,
+        priority: 0,
+        has_proxy,
+        proxy_invalid,
+        proxy_host: String::new(),
+        proxy_shared_count: shared,
+        proxy_shared_with: Vec::new(),
+        has_legacy_user_agent: false,
+        isolation_status: status.to_string(),
+    }
+}
+
+#[test]
+fn register_returns_schema_v15_zero_stream_overhead_and_ignores_legacy_yaml_keys() {
+    let rt = PluginRuntime::default();
+    // Includes removed v0.1.6 YAML keys to prove seamless backward-compatible upgrade.
+    let yaml = br#"
+only_agy_bridge_clients: false
+filter_providers: ["antigravity"]
+exclude_model_patterns: ["*legacy*"]
+strip_internal_usage_fields: true
+preserve_stream_parity: true
+require_per_auth_user_agent: false
+inject_thinking_metadata: true
+normalize_gemini_web_search: true
+max_in_flight_per_auth: 3
+block_unproxied_antigravity_auths: true
+"#;
+    let req = json!({
+        "config_yaml": BASE64.encode(yaml),
+        "schema_version": 15,
+    });
+    let raw = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&req).expect("encode req"),
+    );
+    let env = decode_envelope(&raw);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["result"]["schema_version"], 15);
+    assert_eq!(env["result"]["metadata"]["Name"], PLUGIN_NAME);
+    assert_eq!(env["result"]["capabilities"]["request_normalizer"], true);
+    assert_eq!(
+        env["result"]["capabilities"]["request_interceptor_omit_body_before"],
+        true
+    );
+    assert_eq!(
+        env["result"]["capabilities"]["request_interceptor_omit_body_after"],
+        true
+    );
+    assert_eq!(
+        env["result"]["capabilities"]["session_binding_advisor"],
+        true
+    );
+    assert_eq!(
+        env["result"]["capabilities"]["session_binding_outcome_observer"],
+        true
+    );
+    // Stream interception is removed so SSE streaming has zero FFI overhead.
+    assert!(
+        env["result"]["capabilities"]
+            .get("response_stream_interceptor")
+            .is_none()
+    );
+    assert_eq!(rt.config_snapshot().max_in_flight_per_auth, 3);
+}
+
+#[test]
+fn register_negotiates_schema_v13_for_older_hosts() {
+    let rt = PluginRuntime::default();
+    let req = json!({
+        "config_yaml": BASE64.encode(b"inject_thinking_metadata: true\n"),
+        "schema_version": 13,
+    });
+    let raw = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&req).expect("encode req"),
+    );
+    let env = decode_envelope(&raw);
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["result"]["schema_version"], 13);
+    assert_eq!(rt.negotiated_schema(), 13);
+    assert!(
+        env["result"]["capabilities"]
+            .get("session_binding_advisor")
+            .is_none()
+    );
+    assert!(
+        env["result"]["capabilities"]
+            .get("session_binding_outcome_observer")
+            .is_none()
+    );
+}
+
+#[test]
+fn model_list_enriches_thinking_and_methods_while_skipping_execution_responses() {
+    assert!(looks_like_model_list(
+        br#"{"name":"models/gemini-3-flash","displayName":"Gemini 3 Flash"}"#
+    ));
+
+    let input = json!({
+        "models": [
+            {
+                "name": "models/gemini-4-neon-xhigh",
+                "displayName": "Gemini 4 Neon",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/claude-haiku-4-5",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-2.0-flash-thinking-exp",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gpt-oss-120b-medium"
+            },
+            {
+                "name": "models/text-embedding-004"
+            }
+        ]
+    });
+
+    let resp = rewrite_model_list_bytes(
+        &serde_json::to_vec(&input).expect("encode"),
+        &PluginConfig::default(),
+    )
+    .expect("should rewrite model list");
+
+    let rewritten: Value =
+        serde_json::from_slice(resp.body.as_deref().expect("body")).expect("json");
+    let models = rewritten["models"].as_array().expect("models array");
+    assert_eq!(models.len(), 5);
+    assert_eq!(models[0]["thinking"], true);
+    assert_eq!(
+        models[0]["supportedGenerationMethods"],
+        json!(["generateContent", "streamGenerateContent", "countTokens"])
+    );
+    assert_eq!(models[1]["thinking"], true);
+    assert_eq!(models[2]["thinking"], true);
+    assert_eq!(models[3]["thinking"], false);
+    assert_eq!(models[4]["thinking"], false);
+    assert_eq!(
+        models[4]["supportedGenerationMethods"],
+        json!(["embedContent"])
+    );
+
+    assert!(infer_thinking_support("gpt-5.2"));
+    assert!(infer_thinking_support("grok-4-fast"));
+    assert!(infer_thinking_support("kimi-k2"));
+    assert!(infer_thinking_support("o3-mini"));
+    assert!(!infer_thinking_support("o100-custom"));
+    assert!(!infer_thinking_support("gemini-2.0-flash"));
+
+    // Execution responses bypass base64 decode and return empty OK immediately.
+    let rt = PluginRuntime::default();
+    let exec_req = json!({
+        "Kind": "execution",
+        "Body": "not-even-valid-base64!!!"
+    });
+    let exec_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_RESPONSE_INTERCEPT_AFTER,
+        &serde_json::to_vec(&exec_req).expect("encode"),
+    ));
+    assert_eq!(exec_env["ok"], true);
+    assert!(exec_env["result"].get("Body").is_none());
+}
+
+#[test]
+fn request_before_promotes_conversation_id_clears_self_parent_and_strips_bridge_headers() {
+    let rt = PluginRuntime::default();
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Conversation-Id".to_string(), vec!["conv-123".to_string()]);
+    headers.insert(
+        "X-Parent-Session-Id".to_string(),
+        vec!["conv-123".to_string()],
+    );
+    headers.insert("X-Agy-Bridge".to_string(), vec!["1".to_string()]);
+    headers.insert("x-agy-bridge-custom".to_string(), vec!["".to_string()]);
+    headers.insert(
+        "X-Agy-Bridge-Client".to_string(),
+        vec!["agy-bridge/1.0.19".to_string()],
+    );
+
+    let req = json!({
+        "RequestID": "req-hdr",
+        "Headers": headers
+    });
+    let env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_INTERCEPT_BEFORE,
+        &serde_json::to_vec(&req).expect("encode"),
+    ));
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["result"]["Headers"]["X-Session-Id"][0], "conv-123");
+
+    let cleared: HashSet<&str> = env["result"]["ClearHeaders"]
+        .as_array()
+        .expect("cleared")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(cleared.contains("X-Parent-Session-Id"));
+    assert!(cleared.contains("X-Agy-Bridge"));
+    assert!(cleared.contains("x-agy-bridge-custom"));
+    assert!(cleared.contains("X-Agy-Bridge-Client"));
+}
+
+#[test]
+fn advisor_prefers_isolated_proxy_and_spreads_new_sessions() {
+    let rt = PluginRuntime::default();
+    rt.with_advisor(|advisor| {
+        advisor.set_isolation_profiles_for_test(vec![
+            make_profile("auth-missing", "antigravity", false, false, 0, "missing_proxy"),
+            make_profile("auth-isolated-a", "antigravity", true, false, 0, "isolated"),
+            make_profile("auth-isolated-b", "antigravity", true, false, 0, "isolated"),
+        ]);
+    });
+
+    let pick = |sel: &str| {
+        json!({
+            "Options": { "Metadata": { "selection_id": sel } },
+            "Candidates": [
+                { "ID": "auth-missing", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "auth-isolated-a", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "auth-isolated-b", "Provider": "antigravity", "Priority": 0 }
+            ]
+        })
+    };
+    let env1 = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&pick("sel-1")).expect("encode"),
+    ));
+    assert_eq!(env1["result"]["Handled"], true);
+    let chosen1 = env1["result"]["AuthID"].as_str().expect("auth id").to_string();
+    assert!(chosen1 == "auth-isolated-a" || chosen1 == "auth-isolated-b");
+
+    let outcome = json!({ "result": "applied", "selection_id": "sel-1" });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_SESSION_BINDING_OUTCOME,
+        &serde_json::to_vec(&outcome).expect("encode"),
+    );
+    assert_eq!(rt.with_advisor(|a| a.total_outcomes_applied), 1);
+
+    let env2 = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&pick("sel-2")).expect("encode"),
+    ));
+    let chosen2 = env2["result"]["AuthID"].as_str().expect("auth id").to_string();
+    assert_ne!(chosen1, chosen2);
+    assert!(chosen2 == "auth-isolated-a" || chosen2 == "auth-isolated-b");
+}
+
+#[test]
+fn isolation_audit_detects_shared_proxies_and_redacts_credentials() {
+    assert_eq!(
+        redact_proxy_host("socks5://alice:secret@10.0.0.1:1080"),
+        "socks5://al***@10.0.0.1:1080"
+    );
+    assert_eq!(
+        redact_proxy_host("socks5://w38:secret@10.0.0.1:1080"),
+        "socks5://***@10.0.0.1:1080"
+    );
+    assert_eq!(
+        redact_proxy_host("http://10.0.0.1:8080"),
+        "http://10.0.0.1:8080"
+    );
+    assert_eq!(
+        redact_proxy_host("http://super_secret_api_token_12345:pw@PROXY.EXAMPLE.COM:8080"),
+        "http://su***@proxy.example.com:8080"
+    );
+
+    // Invalid / portless SOCKS5 / port 0 / non-canonical IPv4 / fragments / queries must be rejected.
+    for invalid in [
+        "ftp://1.2.3.4:21",
+        "socks5://1.2.3.4",
+        "socks5h://u:p@1.2.3.4",
+        "http://1.2.3.4:0",
+        "socks5://01.2.3.4:1080",
+        "socks5://127.1:1080",
+        "http://alice:54321#abc@proxy.example.com:8080",
+        "socks5://user:supersecret_no_at_sign",
+        "not-a-url-secret-token",
+        "http://user:pw@bad host:8080",
+        "socks5://alice%3Apw@proxy%3Asecret:1080",
+        "http:\\\\alice:pw@10.0.0.1:8080",
+        "http://proxy.example.com:8080/path?token=leak",
+    ] {
+        assert_eq!(redact_proxy_host(invalid), "<invalid-proxy-url>", "{invalid}");
+        assert!(proxy_route_key(invalid).is_empty(), "{invalid}");
+    }
+
+    assert_eq!(
+        redact_proxy_host("socks5://alice%3Asupersecretpw@10.0.0.1:1080"),
+        "socks5://al***@10.0.0.1:1080"
+    );
+    assert_eq!(
+        redact_proxy_host("socks5://alice%2525253Asupersecretpw@10.0.0.1:1080"),
+        "socks5://al***@10.0.0.1:1080"
+    );
+
+    // Canonical proxy_route_key unifies socks5/socks5h, default ports, trailing dots, IPv6-mapped IPv4, case.
+    assert_eq!(
+        proxy_route_key("socks5://User1:p1@1.2.3.4:1080"),
+        proxy_route_key("socks5h://user1:p2@[::ffff:1.2.3.4]:1080")
+    );
+    assert_eq!(
+        proxy_route_key("http://proxy.example.com.:80"),
+        proxy_route_key("http://PROXY.EXAMPLE.COM")
+    );
+    assert_ne!(
+        proxy_route_key("http://cust%3Asess1:pw@proxy.example.com:8080"),
+        proxy_route_key("http://cust%3Asess2:pw@proxy.example.com:8080")
+    );
+
+    let entries = vec![
+        HostAuthFileEntry {
+            id: "a.json".to_string(),
+            auth_index: "idx-a".to_string(),
+            name: "a.json".to_string(),
+            provider: "antigravity".to_string(),
+            ..Default::default()
+        },
+        HostAuthFileEntry {
+            id: "b.json".to_string(),
+            auth_index: "idx-b".to_string(),
+            name: "b.json".to_string(),
+            provider: "antigravity".to_string(),
+            ..Default::default()
+        },
+        HostAuthFileEntry {
+            id: "c.json".to_string(),
+            auth_index: "idx-c".to_string(),
+            name: "c.json".to_string(),
+            provider: "antigravity".to_string(),
+            ..Default::default()
+        },
+        HostAuthFileEntry {
+            id: "d.json".to_string(),
+            auth_index: "idx-d".to_string(),
+            name: "d.json".to_string(),
+            provider: "antigravity".to_string(),
+            ..Default::default()
+        },
+    ];
+
+    let mut cache = HashMap::new();
+    let mut errs = 0usize;
+    let profiles = build_isolation_profiles_incremental(
+        &entries,
+        true,
+        &mut cache,
+        |idx| match idx {
+            "idx-a" => Ok(json!({
+                "proxy_url": "http://shared_user:p1@9.9.9.9:8080",
+                "user_agent": "antigravity/1.0"
+            })),
+            "idx-b" => Ok(json!({ "proxy_url": "http://SHARED_USER:p2@9.9.9.9:8080" })),
+            "idx-c" => Ok(json!({ "proxy_url": "socks5://w38:secret1@192.168.1.120:1080" })),
+            "idx-d" => Ok(json!({ "proxy_url": "socks5h://w41:secret2@192.168.1.120:1080" })),
+            _ => Err("missing".to_string()),
+        },
+        &mut errs,
+    );
+
+    assert_eq!(errs, 0);
+    assert_eq!(profiles[0].proxy_host, "http://sh***@9.9.9.9:8080");
+    assert_eq!(profiles[0].isolation_status, "shared_proxy");
+    assert_eq!(profiles[0].proxy_shared_count, 1);
+    assert_eq!(profiles[0].proxy_shared_with, vec!["b.json"]);
+    assert!(profiles[0].has_legacy_user_agent);
+
+    assert_eq!(profiles[2].proxy_host, "socks5://***@192.168.1.120:1080");
+    assert_eq!(profiles[2].isolation_status, "isolated");
+    assert!(!profiles[2].has_legacy_user_agent);
+
+    assert_eq!(profiles[3].proxy_host, "socks5h://***@192.168.1.120:1080");
+    assert_eq!(profiles[3].isolation_status, "isolated");
+}
+
+#[test]
+fn advisor_avoids_overloaded_and_recently_failed_credentials() {
+    let rt = PluginRuntime::default();
+    rt.set_config(PluginConfig {
+        max_in_flight_per_auth: 1,
+        ..PluginConfig::default()
+    });
+
+    let after_req = json!({
+        "RequestID": "inflight-1",
+        "Metadata": { "selected_auth_id": "auth-1" }
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_INTERCEPT_AFTER,
+        &serde_json::to_vec(&after_req).expect("encode"),
+    );
+
+    let failed_usage = json!({
+        "AuthID": "auth-2",
+        "Failed": true,
+        "Failure": { "StatusCode": 429 }
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&failed_usage).expect("encode"),
+    );
+
+    let pick = json!({
+        "Candidates": [
+            { "ID": "auth-1", "Provider": "antigravity", "Priority": 0 },
+            { "ID": "auth-2", "Provider": "antigravity", "Priority": 0 },
+            { "ID": "auth-3", "Provider": "antigravity", "Priority": 0 }
+        ]
+    });
+    let env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&pick).expect("encode"),
+    ));
+    assert_eq!(env["result"]["Handled"], true);
+    assert_eq!(env["result"]["AuthID"], "auth-3");
+
+    let complete = json!({ "RequestID": "inflight-1" });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_COMPLETE,
+        &serde_json::to_vec(&complete).expect("encode"),
+    );
+    assert_eq!(rt.with_advisor(|a| a.auth_stats["auth-1"].in_flight), 0);
+}
+
+#[test]
+fn management_registers_single_readonly_status_route() {
+    let rt = PluginRuntime::default();
+    let reg = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_MANAGEMENT_REGISTER,
+        b"{}",
+    ));
+    assert_eq!(reg["ok"], true);
+    let routes = reg["result"]["routes"].as_array().expect("routes");
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["Path"], "/agy-bridge/status");
+    assert!(reg["result"].get("resources").is_none());
+
+    // Removed legacy routes return 404 cleanly.
+    for removed in [
+        ("POST", "/v0/management/agy-bridge/profiles/apply"),
+        ("GET", "/v0/management/agy-bridge/recommended-config"),
+        ("GET", "/v0/resource/plugins/agy-bridge-plugin/status"),
+    ] {
+        let req = json!({ "Method": removed.0, "Path": removed.1 });
+        let env = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_MANAGEMENT_HANDLE,
+            &serde_json::to_vec(&req).expect("encode"),
+        ));
+        assert_eq!(env["result"]["StatusCode"], 404, "{removed:?}");
+    }
+
+    // Status route returns 200 with structured audit JSON.
+    let status_req = json!({ "Method": "GET", "Path": "/v0/management/agy-bridge/status" });
+    let status_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_MANAGEMENT_HANDLE,
+        &serde_json::to_vec(&status_req).expect("encode"),
+    ));
+    assert_eq!(status_env["result"]["StatusCode"], 200);
+    let body = BASE64
+        .decode(status_env["result"]["Body"].as_str().expect("body"))
+        .expect("b64");
+    let parsed: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(parsed["plugin"]["name"], PLUGIN_NAME);
+    assert!(parsed["advisor"].get("credentials_blocked").is_some());
+    assert!(parsed["advisor"].get("web_search_normalized").is_some());
+}
+
+#[test]
+fn concurrent_64_thread_lifecycle_and_normalize_stress_test() {
+    let rt = Arc::new(PluginRuntime::default());
+    let chat_b64 = BASE64.encode(
+        br#"{"model":"gemini-3-flash","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}"#,
+    );
+
+    let mut handles = Vec::new();
+    for tid in 0..64usize {
+        let rt_clone = Arc::clone(&rt);
+        let chat = chat_b64.clone();
+        handles.push(std::thread::spawn(move || {
+            let auth_id = format!("auth-{}", tid % 5);
+            let req_id = format!("stress-req-{tid}");
+
+            let before = json!({
+                "RequestID": req_id,
+                "Headers": { "X-Session-Id": [format!("sess-{tid}")], "X-Agy-Bridge-Client": ["agy-bridge/1.0.19"] }
+            });
+            let env_b = decode_envelope(&dispatch_with_runtime(
+                &rt_clone,
+                METHOD_REQUEST_INTERCEPT_BEFORE,
+                &serde_json::to_vec(&before).expect("encode"),
+            ));
+            assert_eq!(env_b["ok"], true);
+
+            let norm = json!({
+                "FromFormat": "gemini",
+                "ToFormat": "antigravity",
+                "Model": "gemini-3-flash",
+                "Body": chat,
+            });
+            let env_n = decode_envelope(&dispatch_with_runtime(
+                &rt_clone,
+                METHOD_REQUEST_NORMALIZE,
+                &serde_json::to_vec(&norm).expect("encode"),
+            ));
+            assert_eq!(env_n["ok"], true);
+            assert!(env_n["result"].get("Body").is_none());
+
+            let after = json!({
+                "RequestID": req_id,
+                "ToFormat": "antigravity",
+                "Metadata": { "selected_auth_id": auth_id }
+            });
+            let env_a = decode_envelope(&dispatch_with_runtime(
+                &rt_clone,
+                METHOD_REQUEST_INTERCEPT_AFTER,
+                &serde_json::to_vec(&after).expect("encode"),
+            ));
+            assert_eq!(env_a["ok"], true);
+
+            let usage = json!({ "AuthID": auth_id, "Failed": false });
+            let env_u = decode_envelope(&dispatch_with_runtime(
+                &rt_clone,
+                METHOD_USAGE_HANDLE,
+                &serde_json::to_vec(&usage).expect("encode"),
+            ));
+            assert_eq!(env_u["ok"], true);
+
+            let complete = json!({ "RequestID": req_id });
+            let env_end = decode_envelope(&dispatch_with_runtime(
+                &rt_clone,
+                METHOD_REQUEST_COMPLETE,
+                &serde_json::to_vec(&complete).expect("encode"),
+            ));
+            assert_eq!(env_end["ok"], true);
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("stress thread panicked");
+    }
+
+    let (total_in_flight, total_reqs) = rt.with_advisor(|advisor| {
+        let in_flight: usize = advisor.auth_stats.values().map(|s| s.in_flight).sum();
+        let reqs: u64 = advisor.auth_stats.values().map(|s| s.total_requests).sum();
+        (in_flight, reqs)
+    });
+    assert_eq!(total_in_flight, 0);
+    assert_eq!(total_reqs, 64);
+}
+
+#[test]
+fn outcome_correlates_in_both_arrival_orders_without_pick_metadata() {
+    let rt = PluginRuntime::default();
+
+    // Order A: `session_binding.outcome` arrives BEFORE `request.intercept_after`.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_SESSION_BINDING_OUTCOME,
+        &serde_json::to_vec(&json!({ "result": "applied", "selection_id": "sel-cpa-1" }))
+            .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_INTERCEPT_AFTER,
+        &serde_json::to_vec(&json!({
+            "RequestID": "req-a",
+            "Metadata": { "selected_auth_id": "auth-alpha", "selection_id": "sel-cpa-1" }
+        }))
+        .expect("encode"),
+    );
+    // Subsequent usage event with the same selection_id must not double-count.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "SelectionID": "sel-cpa-1",
+            "AuthID": "auth-alpha",
+            "Failed": false
+        }))
+        .expect("encode"),
+    );
+
+    // Order B: `usage.handle` arrives BEFORE `session_binding.outcome`.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "SelectionID": "sel-cpa-2",
+            "AuthID": "auth-beta",
+            "Failed": false
+        }))
+        .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_SESSION_BINDING_OUTCOME,
+        &serde_json::to_vec(&json!({ "result": "applied", "selection_id": "sel-cpa-2" }))
+            .expect("encode"),
+    );
+
+    rt.with_advisor(|a| {
+        assert_eq!(a.total_outcomes_applied, 2);
+        assert_eq!(a.auth_stats["auth-alpha"].bindings_applied, 1);
+        assert_eq!(a.auth_stats["auth-beta"].bindings_applied, 1);
+    });
+}
+
+#[test]
+fn inflight_eviction_retry_and_single_failure_counting_are_exact() {
+    let rt = PluginRuntime::default();
+
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_INTERCEPT_AFTER,
+        &serde_json::to_vec(&json!({
+            "RequestID": "req-retry",
+            "Metadata": { "selected_auth_id": "auth-1" }
+        }))
+        .expect("encode"),
+    );
+    assert_eq!(rt.with_advisor(|a| a.auth_stats["auth-1"].in_flight), 1);
+
+    // Empty RequestID on `after` must NOT leak in_flight.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_INTERCEPT_AFTER,
+        &serde_json::to_vec(&json!({
+            "RequestID": "",
+            "Metadata": { "selected_auth_id": "auth-1" }
+        }))
+        .expect("encode"),
+    );
+    assert_eq!(rt.with_advisor(|a| a.auth_stats["auth-1"].in_flight), 1);
+
+    // TTL eviction drops in_flight back to 0.
+    rt.with_advisor(|a| a.expire_active_request_for_test("req-retry"));
+    assert_eq!(rt.with_advisor(|a| a.auth_stats["auth-1"].in_flight), 0);
+
+    // Completing an already-evicted request must NOT steal in_flight from a live sibling stream.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_INTERCEPT_AFTER,
+        &serde_json::to_vec(&json!({
+            "RequestID": "req-sibling",
+            "Metadata": { "selected_auth_id": "auth-1" }
+        }))
+        .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_COMPLETE,
+        &serde_json::to_vec(&json!({
+            "RequestID": "req-retry",
+            "Metadata": { "selected_auth_id": "auth-1" }
+        }))
+        .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "AuthID": "auth-1",
+            "Failed": true,
+            "Failure": { "StatusCode": 429 }
+        }))
+        .expect("encode"),
+    );
+    rt.with_advisor(|a| {
+        assert_eq!(a.auth_stats["auth-1"].in_flight, 1);
+        assert_eq!(
+            a.auth_stats["auth-1"].recent_failure_count_ro(std::time::Instant::now()),
+            1
+        );
+    });
+}
+
+#[test]
+fn advisor_does_not_invert_higher_priority_non_antigravity_candidate() {
+    let rt = PluginRuntime::default();
+    let pick = json!({
+        "Candidates": [
+            { "ID": "codex-high", "Provider": "codex", "Priority": 10 },
+            { "ID": "agy-a", "Provider": "antigravity", "Priority": 0 },
+            { "ID": "agy-b", "Provider": "antigravity", "Priority": 0 }
+        ]
+    });
+    let env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&pick).expect("encode"),
+    ));
+    assert_eq!(env["result"]["Handled"], false);
+}
+
+#[test]
+fn lexical_isolation_tiering_never_falls_back_to_missing_invalid_or_shared_proxy() {
+    let rt = PluginRuntime::default();
+    rt.set_config(PluginConfig {
+        session_spread_window_sec: 600,
+        max_in_flight_per_auth: 1,
+        prefer_isolated_proxy_auths: true,
+        ..PluginConfig::default()
+    });
+    rt.with_advisor(|advisor| {
+        advisor.set_isolation_profiles_for_test(vec![
+            make_profile("auth-missing", "antigravity", false, false, 0, "missing_proxy"),
+            make_profile("auth-invalid", "antigravity", false, true, 0, "invalid_proxy"),
+            make_profile("auth-shared", "antigravity", true, false, 3, "shared_proxy"),
+            make_profile("auth-isolated", "antigravity", true, false, 0, "isolated"),
+        ]);
+    });
+
+    for i in 0..2 {
+        let _ = dispatch_with_runtime(
+            &rt,
+            METHOD_REQUEST_INTERCEPT_AFTER,
+            &serde_json::to_vec(&json!({
+                "RequestID": format!("iso-req-{i}"),
+                "Metadata": { "selected_auth_id": "auth-isolated" }
+            }))
+            .expect("encode"),
+        );
+    }
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "AuthID": "auth-isolated",
+            "Failed": true,
+            "Failure": { "StatusCode": 429 }
+        }))
+        .expect("encode"),
+    );
+
+    let pick = json!({
+        "Candidates": [
+            { "ID": "auth-missing", "Provider": "antigravity", "Priority": 0 },
+            { "ID": "auth-invalid", "Provider": "antigravity", "Priority": 0 },
+            { "ID": "auth-shared", "Provider": "antigravity", "Priority": 0 },
+            { "ID": "auth-isolated", "Provider": "antigravity", "Priority": 0 }
+        ]
+    });
+    let env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&pick).expect("encode"),
+    ));
+    assert_eq!(env["result"]["Handled"], true);
+    assert_eq!(env["result"]["AuthID"], "auth-isolated");
+
+    // Bounded spread penalty check: a recently bound healthy isolated auth beats an isolated auth with 407 failure.
+    rt.with_advisor(|advisor| {
+        advisor.set_isolation_profiles_for_test(vec![
+            make_profile("iso-a", "antigravity", true, false, 0, "isolated"),
+            make_profile("iso-b", "antigravity", true, false, 0, "isolated"),
+        ]);
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "AuthID": "iso-b",
+            "Failed": true,
+            "Failure": { "StatusCode": 407 }
+        }))
+        .expect("encode"),
+    );
+    let pick_ab = json!({
+        "Candidates": [
+            { "ID": "iso-a", "Provider": "antigravity", "Priority": 0 },
+            { "ID": "iso-b", "Provider": "antigravity", "Priority": 0 }
+        ]
+    });
+    let first = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&pick_ab).expect("encode"),
+    ));
+    assert_eq!(first["result"]["AuthID"], "iso-a");
+    let second = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&pick_ab).expect("encode"),
+    ));
+    assert_eq!(second["result"]["AuthID"], "iso-a");
+}
+
+#[test]
+fn incremental_isolation_cache_skips_unchanged_files_and_retains_on_read_error() {
+    let entries = vec![
+        HostAuthFileEntry {
+            id: "a.json".to_string(),
+            auth_index: "idx-a".to_string(),
+            name: "a.json".to_string(),
+            path: "/auths/a.json".to_string(),
+            size: 512,
+            modtime: "2026-12-17T00:00:00Z".to_string(),
+            provider: "antigravity".to_string(),
+            ..Default::default()
+        },
+        HostAuthFileEntry {
+            id: "disabled.json".to_string(),
+            auth_index: "idx-dis".to_string(),
+            name: "disabled.json".to_string(),
+            path: "/auths/disabled.json".to_string(),
+            size: 512,
+            modtime: "2026-12-17T00:00:00Z".to_string(),
+            provider: "antigravity".to_string(),
+            disabled: true,
+            ..Default::default()
+        },
+        HostAuthFileEntry {
+            id: "runtime.json".to_string(),
+            auth_index: "idx-rt".to_string(),
+            name: "runtime.json".to_string(),
+            provider: "antigravity".to_string(),
+            runtime_only: true,
+            ..Default::default()
+        },
+    ];
+
+    let mut cache = HashMap::new();
+    let mut fetch_calls = 0usize;
+    let mut errs = 0usize;
+
+    let p1 = build_isolation_profiles_incremental(
+        &entries,
+        false,
+        &mut cache,
+        |idx| {
+            fetch_calls += 1;
+            assert_eq!(idx, "idx-a");
+            Ok(json!({ "proxy_url": "socks5://u1:pw@1.2.3.4:1080" }))
+        },
+        &mut errs,
+    );
+    assert_eq!(fetch_calls, 1);
+    assert_eq!(errs, 0);
+    assert_eq!(p1[0].isolation_status, "isolated");
+
+    // Unchanged fingerprint -> 0 host.auth.get calls.
+    let p2 = build_isolation_profiles_incremental(
+        &entries,
+        false,
+        &mut cache,
+        |_| {
+            fetch_calls += 1;
+            Ok(json!({}))
+        },
+        &mut errs,
+    );
+    assert_eq!(fetch_calls, 1);
+    assert_eq!(p2[0].isolation_status, "isolated");
+
+    // Modtime changed + transient read error -> retains last-known-good isolated proxy.
+    let mut modified = entries.clone();
+    modified[0].modtime = "2026-12-17T00:01:00Z".to_string();
+    let p3 = build_isolation_profiles_incremental(
+        &modified,
+        false,
+        &mut cache,
+        |_| {
+            fetch_calls += 1;
+            Err("transient error".to_string())
+        },
+        &mut errs,
+    );
+    assert_eq!(fetch_calls, 2);
+    assert_eq!(errs, 1);
+    assert_eq!(p3[0].isolation_status, "isolated");
+    assert!(p3[0].has_proxy);
+}
+
+#[test]
+fn outbound_proxy_guard_blocks_missing_invalid_and_optional_shared_proxy() {
+    let rt = PluginRuntime::default();
+    rt.with_advisor(|advisor| {
+        advisor.set_isolation_profiles_for_test(vec![
+            make_profile("agy-missing", "antigravity", false, false, 0, "missing_proxy"),
+            make_profile("agy-invalid", "antigravity", false, true, 0, "invalid_proxy"),
+            make_profile("agy-shared", "antigravity", true, false, 2, "shared_proxy"),
+            make_profile("agy-isolated", "antigravity", true, false, 0, "isolated"),
+            make_profile("agy-read-err", "antigravity", false, false, 0, "read_error"),
+            make_profile("codex-no-proxy", "codex", false, false, 0, "missing_proxy"),
+        ]);
+    });
+
+    for bad_id in ["agy-missing", "agy-invalid"] {
+        let env = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_REQUEST_INTERCEPT_AFTER,
+            &serde_json::to_vec(&json!({
+                "RequestID": format!("req-{bad_id}"),
+                "ToFormat": "antigravity",
+                "Metadata": { "selected_auth_id": bad_id }
+            }))
+            .expect("encode"),
+        ));
+        assert_eq!(env["ok"], true);
+        assert_eq!(env["result"]["Terminate"], true);
+        assert_eq!(env["result"]["TerminateScope"], "credential");
+        assert_eq!(env["result"]["StatusCode"], 503);
+        assert!(rt.with_advisor(|a| !a.auth_stats.contains_key(bad_id)));
+    }
+    assert_eq!(rt.with_advisor(|a| a.total_credentials_blocked), 2);
+
+    for (id, to_fmt) in [
+        ("agy-isolated", "antigravity"),
+        ("agy-shared", "antigravity"),
+        ("agy-read-err", "antigravity"),
+        ("agy-uncached-new", "antigravity"),
+        ("codex-no-proxy", "codex"),
+    ] {
+        let env = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_REQUEST_INTERCEPT_AFTER,
+            &serde_json::to_vec(&json!({
+                "RequestID": format!("req-ok-{id}"),
+                "ToFormat": to_fmt,
+                "Metadata": { "selected_auth_id": id }
+            }))
+            .expect("encode"),
+        ));
+        assert_eq!(env["ok"], true);
+        assert!(env["result"].get("Terminate").is_none());
+    }
+
+    rt.set_config(PluginConfig {
+        block_shared_proxy_antigravity_auths: true,
+        ..PluginConfig::default()
+    });
+    let env_shared = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_INTERCEPT_AFTER,
+        &serde_json::to_vec(&json!({
+            "RequestID": "req-shared-blocked",
+            "ToFormat": "antigravity",
+            "Metadata": { "selected_auth_id": "agy-shared" }
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(env_shared["result"]["Terminate"], true);
+    assert_eq!(env_shared["result"]["TerminateScope"], "credential");
+}
+
+#[test]
+fn request_normalize_promotes_google_search_skips_mixed_chat_and_non_gemini_lazily() {
+    let rt = PluginRuntime::default();
+
+    // 1. Dedicated google_search -> promoted to requestType="web_search", camelCase normalized, toolConfig cleaned.
+    let ws_body = json!({
+        "project": "",
+        "model": "gemini-3-flash",
+        "request": {
+            "contents": [{ "role": "user", "parts": [{ "text": "latest rust release" }] }],
+            "tools": [{ "google_search": {} }],
+            "toolConfig": { "functionCallingConfig": { "mode": "AUTO" } }
+        }
+    });
+    let env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_NORMALIZE,
+        &serde_json::to_vec(&json!({
+            "FromFormat": "gemini",
+            "ToFormat": "antigravity",
+            "Model": "gemini-3-flash",
+            "Body": BASE64.encode(serde_json::to_vec(&ws_body).expect("encode")),
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(env["ok"], true);
+    let decoded = BASE64
+        .decode(env["result"]["Body"].as_str().expect("rewritten body"))
+        .expect("b64");
+    let parsed: Value = serde_json::from_slice(&decoded).expect("json");
+    assert_eq!(parsed["requestType"], "web_search");
+    assert!(parsed["request"]["tools"][0].get("googleSearch").is_some());
+    assert!(parsed["request"]["tools"][0].get("google_search").is_none());
+    assert!(parsed["request"].get("toolConfig").is_none());
+    assert_eq!(rt.with_advisor(|a| a.total_web_search_normalized), 1);
+
+    // 2. Mixed googleSearch + functionDeclarations -> unchanged.
+    let mixed_body = json!({
+        "project": "",
+        "model": "gemini-3-flash",
+        "request": {
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+            "tools": [
+                { "googleSearch": {} },
+                { "functionDeclarations": [{ "name": "read_file" }] }
+            ]
+        }
+    });
+    let env_mixed = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_NORMALIZE,
+        &serde_json::to_vec(&json!({
+            "FromFormat": "gemini",
+            "ToFormat": "antigravity",
+            "Model": "gemini-3-flash",
+            "Body": BASE64.encode(serde_json::to_vec(&mixed_body).expect("encode")),
+        }))
+        .expect("encode"),
+    ));
+    assert!(env_mixed["result"].get("Body").is_none());
+
+    // 3. Normal chat -> fast-path skip.
+    let chat_body = json!({
+        "project": "",
+        "model": "gemini-3-flash",
+        "request": { "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }] }
+    });
+    let env_chat = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_NORMALIZE,
+        &serde_json::to_vec(&json!({
+            "FromFormat": "gemini",
+            "ToFormat": "antigravity",
+            "Model": "gemini-3-flash",
+            "Body": BASE64.encode(serde_json::to_vec(&chat_body).expect("encode")),
+        }))
+        .expect("encode"),
+    ));
+    assert!(env_chat["result"].get("Body").is_none());
+
+    // 4. Non-Gemini format skips base64 decode entirely.
+    let env_claude = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_NORMALIZE,
+        &serde_json::to_vec(&json!({
+            "FromFormat": "claude",
+            "ToFormat": "antigravity",
+            "Model": "claude-sonnet-4-6",
+            "Body": "not-base64-at-all!!!"
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(env_claude["ok"], true);
+    assert!(env_claude["result"].get("Body").is_none());
+}

@@ -1,4 +1,4 @@
-# Recommended CLIProxyAPI (v8.1.28+) configuration for agy-bridge + agy-bridge-plugin.
+# Recommended CLIProxyAPI (v8.1.29+) configuration for agy-bridge + agy-bridge-plugin.
 # Merge these sections into your CPA config.yaml.
 
 # 1. Native v8 session pinning
@@ -24,7 +24,7 @@ oauth:
   providers:
     antigravity:
       user-agent-platform: windows/amd64
-      # Keep proactive so /v1beta/models populates immediately on startup/reload (lazy defers catalog until first chat request).
+      # Keep proactive so /v1beta/models populates immediately on startup/reload.
       refresh-mode: proactive
       skip-refresh-on-tos-violation: true
       # Fleet circuit breaker: pause the entire Antigravity pool immediately on the first TOS_VIOLATION.
@@ -45,25 +45,11 @@ plugins:
     agy-bridge-plugin:
       enabled: true
 
-      # When true, model-list filtering & parity headers target agy-bridge clients only.
-      # When false (default), all /v1beta/models and Gemini requests benefit from Google parity.
-      only_agy_bridge_clients: false
-
-      # Optional list of CPA providers whose models should appear in /v1beta/models.
-      # Leave empty to expose all providers, or set ["antigravity"] for strict Antigravity-only parity.
-      filter_providers: []
-
-      # Optional glob patterns (supports `*`) to hide models from /v1beta/models.
-      exclude_model_patterns: []
-
-      # Inject Google Gemini `thinking` capability boolean + token/modality defaults on /v1beta/models.
+      # Inject Google Gemini `thinking` capability boolean and missing generation methods into /v1beta/models.
       inject_thinking_metadata: true
 
-      # Strip CPA-internal `cpaUsageMetadata` / `cpa_usage_metadata` from Gemini JSON & SSE responses.
-      strip_internal_usage_fields: true
-
-      # Preserve Google Gemini response fields (including missing `modelVersion`) while leaving thoughtSignature untouched.
-      preserve_stream_parity: true
+      # Promote dedicated Gemini /v1beta/models Google Search requests to native Antigravity requestType=web_search.
+      normalize_gemini_web_search: true
 
       # Soft per-auth concurrency ceiling used by SessionBindingAdvisor (CPA v8.1.29+ Schema v14+).
       max_in_flight_per_auth: 2
@@ -80,10 +66,3 @@ plugins:
 
       # Optional stricter guard: also reject Antigravity credentials sharing a proxy route with another auth.
       block_shared_proxy_antigravity_auths: false
-
-      # Promote dedicated Gemini /v1beta/models Google Search requests to native Antigravity requestType=web_search.
-      normalize_gemini_web_search: true
-
-      # Leave false (default) when using CPA's native oauth.providers.antigravity.user-agent-platform.
-      # Set true only if you require explicit per-auth user_agent overrides inside each auth JSON.
-      require_per_auth_user_agent: false

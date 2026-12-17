@@ -25,7 +25,6 @@ pub const METHOD_REQUEST_INTERCEPT_AFTER: &str = "request.intercept_after";
 pub const METHOD_REQUEST_COMPLETE: &str = "request.complete";
 
 pub const METHOD_RESPONSE_INTERCEPT_AFTER: &str = "response.intercept_after";
-pub const METHOD_RESPONSE_INTERCEPT_STREAM_CHUNK: &str = "response.intercept_stream_chunk";
 
 pub const METHOD_SCHEDULER_PICK: &str = "scheduler.pick";
 pub const METHOD_SESSION_BINDING_OUTCOME: &str = "session_binding.outcome";
@@ -38,9 +37,6 @@ pub const METHOD_MANAGEMENT_HANDLE: &str = "management.handle";
 pub const METHOD_HOST_LOG: &str = "host.log";
 pub const METHOD_HOST_AUTH_LIST: &str = "host.auth.list";
 pub const METHOD_HOST_AUTH_GET: &str = "host.auth.get";
-pub const METHOD_HOST_AUTH_MODELS: &str = "host.auth.models";
-
-pub const STREAM_CHUNK_HEADER_INIT_INDEX: i32 = -1;
 
 pub type HeaderMap = BTreeMap<String, Vec<String>>;
 pub type QueryMap = BTreeMap<String, Vec<String>>;
@@ -85,8 +81,6 @@ struct StoredHostApi {
 static HOST_API: RwLock<Option<StoredHostApi>> = RwLock::new(None);
 
 /// Stores the host callback table provided during `cliproxy_plugin_init`.
-///
-/// Returns `Err` if a non-null host table declares an unsupported `abi_version`.
 ///
 /// # Safety
 /// The caller must pass either a null pointer or a valid `CliproxyHostApi` pointer
@@ -241,18 +235,15 @@ pub fn host_call_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         .ok_or_else(|| format!("host call {method} missing result"))
 }
 
-pub fn host_log(level: &str, message: &str, host_callback_id: Option<&str>, fields: Option<Value>) {
+pub fn host_log(level: &str, message: &str, fields: Option<Value>) {
     #[derive(Serialize)]
     struct LogReq<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        host_callback_id: Option<&'a str>,
         level: &'a str,
         message: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         fields: Option<Value>,
     }
     let req = LogReq {
-        host_callback_id: host_callback_id.filter(|s| !s.is_empty()),
         level,
         message,
         fields,
@@ -278,16 +269,17 @@ pub unsafe fn c_str_to_str<'a>(ptr: *const c_char) -> Result<&'a str, &'static s
 // Base64 helpers for Go `[]byte` JSON fields
 // ---------------------------------------------------------------------------
 
+/// Lazily decodes an optional base64 JSON string only when a hook actually needs the payload.
+pub fn decode_base64_opt(encoded: Option<&str>) -> Option<Vec<u8>> {
+    let raw = encoded?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    BASE64_STANDARD.decode(raw.as_bytes()).ok()
+}
+
 pub mod base64_bytes {
     use super::*;
-
-    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let encoded = BASE64_STANDARD.encode(bytes);
-        serializer.serialize_str(&encoded)
-    }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
     where
@@ -317,21 +309,6 @@ pub mod base64_opt_bytes {
                 serializer.serialize_str(&encoded)
             }
             _ => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let opt = Option::<String>::deserialize(deserializer)?;
-        match opt {
-            None => Ok(None),
-            Some(s) if s.is_empty() => Ok(None),
-            Some(s) => BASE64_STANDARD
-                .decode(s.as_bytes())
-                .map(Some)
-                .map_err(serde::de::Error::custom),
         }
     }
 }
@@ -437,9 +414,6 @@ pub struct RpcCapabilities {
     pub response_interceptor: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub response_interceptor_omit_request_bodies: bool,
-    pub response_stream_interceptor: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    pub stream_chunk_omit_request_bodies_on_header_init: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub session_binding_advisor: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -449,31 +423,19 @@ pub struct RpcCapabilities {
 }
 
 // ---------------------------------------------------------------------------
-// Request / Response / Stream Intercept RPC types (PascalCase Go struct wire)
+// Request / Response Intercept RPC types (PascalCase Go struct wire)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RequestInterceptRequest {
     #[serde(rename = "RequestID", default)]
     pub request_id: String,
-    #[serde(rename = "TraceID", default)]
-    pub trace_id: String,
-    #[serde(rename = "SourceFormat", default)]
-    pub source_format: String,
     #[serde(rename = "ToFormat", default)]
     pub to_format: String,
-    #[serde(rename = "Model", default)]
-    pub model: String,
-    #[serde(rename = "RequestedModel", default)]
-    pub requested_model: String,
-    #[serde(rename = "Stream", default)]
-    pub stream: bool,
     #[serde(rename = "Headers", default)]
     pub headers: Option<HeaderMap>,
     #[serde(rename = "Metadata", default)]
     pub metadata: Option<Map<String, Value>>,
-    #[serde(default)]
-    pub host_callback_id: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -484,17 +446,14 @@ pub struct RequestTransformRequest {
     pub to_format: String,
     #[serde(rename = "Model", default)]
     pub model: String,
-    #[serde(rename = "Stream", default)]
-    pub stream: bool,
-    #[serde(rename = "Body", default, with = "base64_bytes")]
-    pub body: Vec<u8>,
+    #[serde(rename = "Body", default)]
+    pub body_b64: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct PayloadResponse {
     #[serde(
         rename = "Body",
-        default,
         with = "base64_opt_bytes",
         skip_serializing_if = "Option::is_none"
     )]
@@ -507,7 +466,6 @@ pub struct RequestInterceptResponse {
     pub headers: Option<HeaderMap>,
     #[serde(
         rename = "Body",
-        default,
         with = "base64_opt_bytes",
         skip_serializing_if = "Option::is_none"
     )]
@@ -524,7 +482,6 @@ pub struct RequestInterceptResponse {
     pub response_headers: Option<HeaderMap>,
     #[serde(
         rename = "ResponseBody",
-        default,
         with = "base64_opt_bytes",
         skip_serializing_if = "Option::is_none"
     )]
@@ -535,16 +492,14 @@ fn is_zero_i32(v: &i32) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct RequestCompletion {
     #[serde(rename = "RequestID", default)]
     pub request_id: String,
-    #[serde(rename = "Model", default)]
-    pub model: String,
-    #[serde(rename = "Outcome", default)]
-    pub outcome: String,
-    #[serde(rename = "StatusCode", default)]
-    pub status_code: i32,
     #[serde(rename = "Metadata", default)]
     pub metadata: Option<Map<String, Value>>,
 }
@@ -553,86 +508,18 @@ pub struct RequestCompletion {
 pub struct ResponseInterceptRequest {
     #[serde(rename = "Kind", default)]
     pub kind: String,
-    #[serde(rename = "RequestID", default)]
-    pub request_id: String,
-    #[serde(rename = "SourceFormat", default)]
-    pub source_format: String,
-    #[serde(rename = "Model", default)]
-    pub model: String,
-    #[serde(rename = "RequestedModel", default)]
-    pub requested_model: String,
-    #[serde(rename = "Stream", default)]
-    pub stream: bool,
-    #[serde(rename = "RequestHeaders", default)]
-    pub request_headers: Option<HeaderMap>,
-    #[serde(rename = "ResponseHeaders", default)]
-    pub response_headers: Option<HeaderMap>,
-    #[serde(rename = "Body", default, with = "base64_bytes")]
-    pub body: Vec<u8>,
-    #[serde(rename = "StatusCode", default)]
-    pub status_code: i32,
-    #[serde(rename = "Metadata", default)]
-    pub metadata: Option<Map<String, Value>>,
-    #[serde(default)]
-    pub host_callback_id: String,
+    #[serde(rename = "Body", default)]
+    pub body_b64: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct ResponseInterceptResponse {
-    #[serde(rename = "Headers", skip_serializing_if = "Option::is_none")]
-    pub headers: Option<HeaderMap>,
     #[serde(
         rename = "Body",
-        default,
         with = "base64_opt_bytes",
         skip_serializing_if = "Option::is_none"
     )]
     pub body: Option<Vec<u8>>,
-    #[serde(rename = "ClearHeaders", skip_serializing_if = "Vec::is_empty")]
-    pub clear_headers: Vec<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct StreamChunkInterceptRequest {
-    #[serde(rename = "RequestID", default)]
-    pub request_id: String,
-    #[serde(rename = "SourceFormat", default)]
-    pub source_format: String,
-    #[serde(rename = "Model", default)]
-    pub model: String,
-    #[serde(rename = "RequestedModel", default)]
-    pub requested_model: String,
-    #[serde(rename = "RequestHeaders", default)]
-    pub request_headers: Option<HeaderMap>,
-    #[serde(rename = "ResponseHeaders", default)]
-    pub response_headers: Option<HeaderMap>,
-    #[serde(rename = "Body", default, with = "base64_bytes")]
-    pub body: Vec<u8>,
-    #[serde(rename = "ChunkIndex", default)]
-    pub chunk_index: i32,
-    #[serde(rename = "Metadata", default)]
-    pub metadata: Option<Map<String, Value>>,
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct StreamChunkInterceptResponse {
-    #[serde(rename = "Headers", skip_serializing_if = "Option::is_none")]
-    pub headers: Option<HeaderMap>,
-    #[serde(
-        rename = "Body",
-        default,
-        with = "base64_opt_bytes",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub body: Option<Vec<u8>>,
-    #[serde(rename = "ClearHeaders", skip_serializing_if = "Vec::is_empty")]
-    pub clear_headers: Vec<String>,
-    #[serde(rename = "DropChunk", skip_serializing_if = "is_false")]
-    pub drop_chunk: bool,
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
 }
 
 // ---------------------------------------------------------------------------
@@ -641,20 +528,10 @@ fn is_false(v: &bool) -> bool {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct SchedulerPickRequest {
-    #[serde(rename = "Provider", default)]
-    pub provider: String,
-    #[serde(rename = "Providers", default)]
-    pub providers: Option<Vec<String>>,
-    #[serde(rename = "Model", default)]
-    pub model: String,
-    #[serde(rename = "Stream", default)]
-    pub stream: bool,
     #[serde(rename = "Options", default)]
     pub options: Option<SchedulerOptions>,
     #[serde(rename = "Candidates", default)]
     pub candidates: Option<Vec<SchedulerAuthCandidate>>,
-    #[serde(default)]
-    pub host_callback_id: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -684,8 +561,6 @@ pub struct SchedulerPickResponse {
 #[derive(Debug, Default, Deserialize)]
 pub struct SessionBindingOutcomeEvent {
     #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
     pub result: String,
     #[serde(default)]
     pub selection_id: String,
@@ -693,22 +568,10 @@ pub struct SessionBindingOutcomeEvent {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct UsageRecord {
-    #[serde(rename = "RequestID", default)]
-    pub request_id: String,
     #[serde(rename = "SelectionID", default)]
     pub selection_id: String,
-    #[serde(rename = "Provider", default)]
-    pub provider: String,
-    #[serde(rename = "Model", default)]
-    pub model: String,
-    #[serde(rename = "SessionID", default)]
-    pub session_id: String,
-    #[serde(rename = "ParentSessionID", default)]
-    pub parent_session_id: String,
     #[serde(rename = "AuthID", default)]
     pub auth_id: String,
-    #[serde(rename = "AuthIndex", default)]
-    pub auth_index: String,
     #[serde(rename = "Failed", default)]
     pub failed: bool,
     #[serde(rename = "Failure", default)]
@@ -722,15 +585,13 @@ pub struct UsageFailure {
 }
 
 // ---------------------------------------------------------------------------
-// Management API & Resource Route RPC types
+// Management API RPC types
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 pub struct ManagementRegistrationResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<ManagementRoute>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub resources: Vec<ResourceRoute>,
 }
 
 #[derive(Debug, Serialize)]
@@ -742,28 +603,14 @@ pub struct ManagementRoute {
     pub description: String,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct ResourceRoute {
-    pub path: String,
-    pub menu: String,
-    pub description: String,
-}
-
 #[derive(Debug, Default, Deserialize)]
 pub struct ManagementRequest {
     #[serde(rename = "Method", default)]
     pub method: String,
     #[serde(rename = "Path", default)]
     pub path: String,
-    #[serde(rename = "Headers", default)]
-    pub headers: Option<HeaderMap>,
     #[serde(rename = "Query", default)]
     pub query: Option<QueryMap>,
-    #[serde(rename = "Body", default, with = "base64_bytes")]
-    pub body: Vec<u8>,
-    #[serde(default)]
-    pub host_callback_id: String,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -774,7 +621,6 @@ pub struct ManagementResponse {
     pub headers: Option<HeaderMap>,
     #[serde(
         rename = "Body",
-        default,
         with = "base64_opt_bytes",
         skip_serializing_if = "Option::is_none"
     )]
@@ -791,7 +637,7 @@ pub struct HostAuthListResponse {
     pub files: Vec<HostAuthFileEntry>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct HostAuthFileEntry {
     #[serde(default)]
     pub id: String,
@@ -822,13 +668,7 @@ pub struct HostAuthFileEntry {
     #[serde(default)]
     pub email: String,
     #[serde(default)]
-    pub project_id: String,
-    #[serde(default)]
     pub priority: i32,
-    #[serde(default)]
-    pub success: i64,
-    #[serde(default)]
-    pub failed: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -839,37 +679,7 @@ pub struct HostAuthGetRequest<'a> {
 #[derive(Debug, Default, Deserialize)]
 pub struct HostAuthGetResponse {
     #[serde(default)]
-    pub auth_index: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
     pub json: Value,
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct HostAuthModelsRequest<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auth_index: Option<&'a str>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct HostAuthModelsResponse {
-    #[serde(default)]
-    pub credentials: Vec<HostAuthModels>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-pub struct HostAuthModels {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub auth_index: String,
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub models: Vec<String>,
 }
 
 /// Case-insensitive lookup for the first non-empty value of an HTTP header map.
@@ -886,9 +696,4 @@ pub fn header_first<'a>(headers: Option<&'a HeaderMap>, name: &str) -> Option<&'
         }
     }
     None
-}
-
-/// Returns true if the request carries `X-Agy-Bridge-Client`.
-pub fn is_agy_bridge_request(headers: Option<&HeaderMap>) -> bool {
-    header_first(headers, "x-agy-bridge-client").is_some()
 }

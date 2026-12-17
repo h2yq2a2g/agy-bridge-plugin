@@ -1,4 +1,5 @@
-//! Multi-auth isolation tracking and CPA Schema v14/v15 `SessionBindingAdvisor` + outcome observer.
+//! Multi-auth proxy isolation tracking, fail-closed outbound guard, and CPA Schema v14/v15
+//! `SessionBindingAdvisor` + `SessionBindingOutcomeObserver`.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,7 +32,7 @@ const MAX_RECENT_FAILURES: usize = 64;
 const MAX_AUTH_STATS: usize = 2_048;
 const AUTH_STATS_IDLE_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_SHARED_PROXY_PEERS_SHOWN: usize = 8;
-const NO_ISOLATED_WARN_INTERVAL: Duration = Duration::from_secs(60);
+const WARN_RATE_LIMIT: Duration = Duration::from_secs(60);
 
 const TIER_MISSING_OR_INVALID_PROXY: u8 = 0;
 const TIER_SHARED_PROXY: u8 = 1;
@@ -94,11 +95,6 @@ impl AuthRuntimeStats {
         }
     }
 
-    pub fn recent_failure_count(&mut self, now: Instant) -> usize {
-        self.prune_failures(now);
-        self.recent_failures.len()
-    }
-
     pub fn recent_failure_count_ro(&self, now: Instant) -> usize {
         self.recent_failures
             .iter()
@@ -133,8 +129,7 @@ pub struct AuthIsolationProfile {
     pub proxy_host: String,
     pub proxy_shared_count: usize,
     pub proxy_shared_with: Vec<String>,
-    pub user_agent: String,
-    pub user_agent_unique: bool,
+    pub has_legacy_user_agent: bool,
     pub isolation_status: String,
 }
 
@@ -144,7 +139,7 @@ pub struct CachedAuthFileMeta {
     pub size: i64,
     pub modtime: String,
     pub proxy_url: String,
-    pub user_agent: String,
+    pub has_legacy_user_agent: bool,
 }
 
 #[derive(Debug, Default)]
@@ -171,6 +166,29 @@ fn tie_break_hash(seed: u64, auth_id: &str) -> u64 {
     h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     h ^= h >> 33;
     h
+}
+
+fn evict_oldest_entries<V>(
+    map: &mut HashMap<String, V>,
+    max_entries: usize,
+    timestamp: impl Fn(&V) -> Option<Instant>,
+    mut on_evict: impl FnMut(&V),
+) {
+    let target = max_entries.saturating_sub(max_entries / 8);
+    let excess = map.len().saturating_sub(target);
+    if excess == 0 {
+        return;
+    }
+    let mut entries: Vec<(String, Option<Instant>)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), timestamp(v)))
+        .collect();
+    entries.sort_by_key(|(_, ts)| *ts);
+    for (key, _) in entries.into_iter().take(excess) {
+        if let Some(removed) = map.remove(&key) {
+            on_evict(&removed);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -224,28 +242,9 @@ impl Default for AdvisorState {
 
 impl AdvisorState {
     pub fn reset(&mut self) {
-        self.active_requests.clear();
-        self.selection_to_auth.clear();
-        self.pending_outcomes.clear();
-        self.auth_stats.clear();
-        self.isolation_cache.generation = self.isolation_cache.generation.wrapping_add(1);
-        self.isolation_cache.refreshed_at = None;
-        self.isolation_cache.last_failed_at = None;
-        self.isolation_cache.profiles_by_id.clear();
-        self.last_pruned_at = None;
-        self.prune_watermark = 0;
-        self.stats_prune_watermark = 0;
-        self.max_seen_candidates = 0;
-        self.tie_break_seed = generate_tie_break_seed();
-        self.last_no_isolated_warn = None;
-        self.last_blocked_warn = None;
-        self.total_advice_calls = 0;
-        self.total_advice_handled = 0;
-        self.total_outcomes_applied = 0;
-        self.total_outcomes_superseded = 0;
-        self.total_outcomes_unbound = 0;
-        self.total_credentials_blocked = 0;
-        self.total_web_search_normalized = 0;
+        let next_gen = self.isolation_cache.generation.wrapping_add(1);
+        *self = Self::default();
+        self.isolation_cache.generation = next_gen;
     }
 
     /// Outbound fail-closed proxy guard executed inside `request.intercept_after` before CPA dials Google.
@@ -267,32 +266,27 @@ impl AdvisorState {
         }
         let auth_id = extract_selected_auth_id(req.metadata.as_ref())?;
         let profile = self.isolation_cache.profiles_by_id.get(&auth_id)?;
-        if !is_antigravity_provider(&profile.provider) {
-            return None;
-        }
-        if profile.isolation_status == "read_error" {
+        if !is_antigravity_provider(&profile.provider) || profile.isolation_status == "read_error" {
             return None;
         }
 
-        let block_reason: Option<&'static str> = if cfg.block_unproxied_antigravity_auths
-            && profile.proxy_invalid
+        let reason: &'static str = if cfg.block_unproxied_antigravity_auths && profile.proxy_invalid
         {
-            Some("invalid_proxy")
+            "invalid_proxy"
         } else if cfg.block_unproxied_antigravity_auths && !profile.has_proxy {
-            Some("missing_proxy")
+            "missing_proxy"
         } else if cfg.block_shared_proxy_antigravity_auths && profile.proxy_shared_count > 0 {
-            Some("shared_proxy")
+            "shared_proxy"
         } else {
-            None
+            return None;
         };
 
-        let reason = block_reason?;
         self.total_credentials_blocked = self.total_credentials_blocked.saturating_add(1);
 
         let now = Instant::now();
         let warn_msg = if self
             .last_blocked_warn
-            .is_none_or(|ts| now.saturating_duration_since(ts) >= NO_ISOLATED_WARN_INTERVAL)
+            .is_none_or(|ts| now.saturating_duration_since(ts) >= WARN_RATE_LIMIT)
         {
             self.last_blocked_warn = Some(now);
             Some(format!(
@@ -318,14 +312,12 @@ impl AdvisorState {
 
         Some((
             RequestInterceptResponse {
-                headers: None,
-                body: None,
-                clear_headers: Vec::new(),
                 terminate: true,
                 terminate_scope: "credential".to_string(),
                 status_code: 503,
                 response_headers: Some(resp_headers),
                 response_body: Some(body),
+                ..RequestInterceptResponse::default()
             },
             warn_msg,
         ))
@@ -335,17 +327,10 @@ impl AdvisorState {
         let now = Instant::now();
         self.prune_stale(now);
 
-        let auth_id = extract_selected_auth_id(req.metadata.as_ref());
-        let selection_id = extract_selection_id_from_metadata(req.metadata.as_ref());
-
-        let Some(auth_id) = auth_id else {
+        let Some(auth_id) = extract_selected_auth_id(req.metadata.as_ref()) else {
             return;
         };
-
-        // Correlate CPA's post-pick `selection_id` with the chosen `auth_id` so
-        // `SessionBindingOutcomeObserver` events credit the right credential even when
-        // `session_binding.outcome` arrived before `request.intercept_after`.
-        if let Some(sel_id) = selection_id {
+        if let Some(sel_id) = extract_selection_id_from_metadata(req.metadata.as_ref()) {
             self.record_selection_auth(&sel_id, &auth_id, now);
         }
 
@@ -387,8 +372,7 @@ impl AdvisorState {
             self.record_selection_auth(&sel_id, &auth_id, now);
         }
 
-        // Only decrement `in_flight` when this exact `request_id` was actively tracked,
-        // preventing negative drift or stealing slots from sibling concurrent streams.
+        // Only decrement `in_flight` when this exact `request_id` was actively tracked.
         let tracked_auth = if !completion.request_id.is_empty() {
             self.active_requests
                 .remove(&completion.request_id)
@@ -460,13 +444,16 @@ impl AdvisorState {
             return;
         }
 
-        // Consume matched selection_id immediately (CPA outcome reporter is single-use sync.Once)
-        // so selection_to_auth stays small even under 500-account burst load.
         if let Some(mapping) = self.selection_to_auth.remove(sel_id) {
             self.apply_outcome_to_auth(&mapping.auth_id, kind, now);
         } else {
             if self.pending_outcomes.len() >= MAX_CORRELATION_ENTRIES {
-                self.evict_oldest_pending_outcomes();
+                evict_oldest_entries(
+                    &mut self.pending_outcomes,
+                    MAX_CORRELATION_ENTRIES,
+                    |list| list.first().map(|v| v.created_at),
+                    |_| {},
+                );
             }
             let queue = self.pending_outcomes.entry(sel_id.to_string()).or_default();
             if queue.len() < 4 {
@@ -488,13 +475,17 @@ impl AdvisorState {
             for item in pending {
                 self.apply_outcome_to_auth(aid, item.kind, item.created_at);
             }
-            // Outcomes already reconciled; no need to retain selection_id mapping.
             return;
         }
         if self.selection_to_auth.len() >= MAX_CORRELATION_ENTRIES
             && !self.selection_to_auth.contains_key(sel)
         {
-            self.evict_oldest_selection_mappings();
+            evict_oldest_entries(
+                &mut self.selection_to_auth,
+                MAX_CORRELATION_ENTRIES,
+                |v| Some(v.created_at),
+                |_| {},
+            );
         }
         self.selection_to_auth.insert(
             sel.to_string(),
@@ -587,11 +578,9 @@ impl AdvisorState {
             .collect()
     }
 
-    /// Injects isolation profiles directly (for unit tests without a live CPA host).
     #[cfg(test)]
     pub fn set_isolation_profiles_for_test(&mut self, profiles: Vec<AuthIsolationProfile>) {
-        let map = build_profile_map(profiles);
-        self.isolation_cache.profiles_by_id = map;
+        self.isolation_cache.profiles_by_id = build_profile_map(profiles);
         self.isolation_cache.refreshed_at = Some(Instant::now());
         self.isolation_cache.last_failed_at = None;
     }
@@ -632,10 +621,8 @@ impl AdvisorState {
         if top_candidates
             .iter()
             .any(|c| !is_antigravity_provider(&c.provider))
+            || top_candidates.len() < 2
         {
-            return (SchedulerPickResponse::default(), None);
-        }
-        if top_candidates.len() < 2 {
             return (SchedulerPickResponse::default(), None);
         }
 
@@ -663,7 +650,7 @@ impl AdvisorState {
             && chosen_tier < TIER_UNKNOWN_UNCACHED
             && self
                 .last_no_isolated_warn
-                .is_none_or(|ts| now.saturating_duration_since(ts) >= NO_ISOLATED_WARN_INTERVAL)
+                .is_none_or(|ts| now.saturating_duration_since(ts) >= WARN_RATE_LIMIT)
         {
             self.last_no_isolated_warn = Some(now);
             warning = Some(format!(
@@ -692,8 +679,7 @@ impl AdvisorState {
 
     /// Scores a candidate using strict lexical `(isolation_tier, intra_tier_score)`.
     /// Under `prefer_isolated_proxy_auths`, a dedicated isolated proxy credential (tier 3)
-    /// NEVER loses to a shared-proxy (tier 1) or missing/invalid-proxy (tier 0) credential,
-    /// even when the isolated credential has in-flight load, spread penalty, or a transient 429.
+    /// NEVER loses to a shared-proxy (tier 1) or missing/invalid-proxy (tier 0) credential.
     fn score_candidate(&self, auth_id: &str, cfg: &PluginConfig, now: Instant) -> (u8, i64) {
         let mut score: i64 = 0;
 
@@ -728,23 +714,16 @@ impl AdvisorState {
                 let scaled = ((u128::from(remaining) * 1_000) / u128::from(window)) as i64;
                 score = score.saturating_sub(2_000_i64.saturating_add(scaled));
             } else {
-                // Favor least-recently-bound credentials up to a modest bonus cap.
                 score = score.saturating_add((elapsed.min(3_600) as i64) / 6);
             }
         } else {
-            // Never bound yet in this process: strong preference to spread load.
             score = score.saturating_add(1_500);
         }
 
-        // 4. Lexical isolation tier + User-Agent hygiene tie-break.
+        // 4. Lexical isolation tier.
         let tier = if cfg.prefer_isolated_proxy_auths {
             match self.isolation_cache.profiles_by_id.get(auth_id) {
                 Some(profile) => {
-                    if (!profile.user_agent.is_empty() && profile.user_agent_unique)
-                        || (!cfg.require_per_auth_user_agent && profile.user_agent.is_empty())
-                    {
-                        score = score.saturating_add(500);
-                    }
                     if profile.isolation_status == "read_error" {
                         TIER_UNKNOWN_UNCACHED
                     } else if profile.has_proxy && profile.proxy_shared_count == 0 {
@@ -806,13 +785,28 @@ impl AdvisorState {
             }
         }
         if self.active_requests.len() > MAX_ACTIVE_REQUESTS {
-            self.evict_oldest_active_requests();
+            let auth_stats = &mut self.auth_stats;
+            evict_oldest_entries(
+                &mut self.active_requests,
+                MAX_ACTIVE_REQUESTS,
+                |v| Some(v.started_at),
+                |removed| {
+                    if let Some(stats) = auth_stats.get_mut(&removed.auth_id) {
+                        stats.in_flight = stats.in_flight.saturating_sub(1);
+                    }
+                },
+            );
         }
 
         self.selection_to_auth
             .retain(|_, v| now.saturating_duration_since(v.created_at) < CORRELATION_TTL);
         if self.selection_to_auth.len() > MAX_CORRELATION_ENTRIES {
-            self.evict_oldest_selection_mappings();
+            evict_oldest_entries(
+                &mut self.selection_to_auth,
+                MAX_CORRELATION_ENTRIES,
+                |v| Some(v.created_at),
+                |_| {},
+            );
         }
 
         self.pending_outcomes.retain(|_, list| {
@@ -820,7 +814,12 @@ impl AdvisorState {
             !list.is_empty()
         });
         if self.pending_outcomes.len() > MAX_CORRELATION_ENTRIES {
-            self.evict_oldest_pending_outcomes();
+            evict_oldest_entries(
+                &mut self.pending_outcomes,
+                MAX_CORRELATION_ENTRIES,
+                |list| list.first().map(|v| v.created_at),
+                |_| {},
+            );
         }
 
         if self.auth_stats.len() > stats_cap {
@@ -842,61 +841,6 @@ impl AdvisorState {
             .saturating_add(64);
     }
 
-    fn evict_oldest_active_requests(&mut self) {
-        let target = MAX_ACTIVE_REQUESTS.saturating_sub(MAX_ACTIVE_REQUESTS / 8);
-        let excess = self.active_requests.len().saturating_sub(target);
-        if excess == 0 {
-            return;
-        }
-        let mut entries: Vec<(String, Instant)> = self
-            .active_requests
-            .iter()
-            .map(|(k, v)| (k.clone(), v.started_at))
-            .collect();
-        entries.sort_by_key(|(_, ts)| *ts);
-        for (key, _) in entries.into_iter().take(excess) {
-            if let Some(removed) = self.active_requests.remove(&key)
-                && let Some(stats) = self.auth_stats.get_mut(&removed.auth_id)
-            {
-                stats.in_flight = stats.in_flight.saturating_sub(1);
-            }
-        }
-    }
-
-    fn evict_oldest_selection_mappings(&mut self) {
-        let target = MAX_CORRELATION_ENTRIES.saturating_sub(MAX_CORRELATION_ENTRIES / 8);
-        let excess = self.selection_to_auth.len().saturating_sub(target);
-        if excess == 0 {
-            return;
-        }
-        let mut entries: Vec<(String, Instant)> = self
-            .selection_to_auth
-            .iter()
-            .map(|(k, v)| (k.clone(), v.created_at))
-            .collect();
-        entries.sort_by_key(|(_, ts)| *ts);
-        for (key, _) in entries.into_iter().take(excess) {
-            self.selection_to_auth.remove(&key);
-        }
-    }
-
-    fn evict_oldest_pending_outcomes(&mut self) {
-        let target = MAX_CORRELATION_ENTRIES.saturating_sub(MAX_CORRELATION_ENTRIES / 8);
-        let excess = self.pending_outcomes.len().saturating_sub(target);
-        if excess == 0 {
-            return;
-        }
-        let mut entries: Vec<(String, Instant)> = self
-            .pending_outcomes
-            .iter()
-            .filter_map(|(k, list)| list.first().map(|v| (k.clone(), v.created_at)))
-            .collect();
-        entries.sort_by_key(|(_, ts)| *ts);
-        for (key, _) in entries.into_iter().take(excess) {
-            self.pending_outcomes.remove(&key);
-        }
-    }
-
     fn prune_idle_auth_stats(&mut self, now: Instant, cap: usize) {
         let cached_ids = &self.isolation_cache.profiles_by_id;
         self.auth_stats.retain(|id, stats| {
@@ -915,8 +859,6 @@ impl AdvisorState {
             return;
         }
         let excess = self.auth_stats.len().saturating_sub(cap);
-        // Protect in-flight, cached, AND recently failed auths from eviction so failure
-        // penalties are never erased during cache-empty bursts.
         let mut removable: Vec<(String, Option<Instant>)> = self
             .auth_stats
             .iter()
@@ -1017,7 +959,6 @@ fn has_valid_file_fingerprint(entry: &HostAuthFileEntry) -> bool {
 /// so steady-state refreshes across 500+ accounts make **1 `host.auth.list` + 0 `host.auth.get`**
 /// RPCs when files have not changed.
 pub fn fetch_live_isolation_profiles_incremental(
-    require_per_auth_ua: bool,
     include_non_active: bool,
     meta_cache: &mut HashMap<String, CachedAuthFileMeta>,
 ) -> Result<Vec<AuthIsolationProfile>, String> {
@@ -1025,7 +966,6 @@ pub fn fetch_live_isolation_profiles_incremental(
     let mut read_errors = 0usize;
     let profiles = build_isolation_profiles_incremental(
         &list.files,
-        require_per_auth_ua,
         include_non_active,
         meta_cache,
         |auth_index| {
@@ -1044,16 +984,14 @@ pub fn fetch_live_isolation_profiles_incremental(
                 "agy-bridge-plugin: {read_errors} credential file(s) failed host.auth.get during isolation refresh; retained prior cached metadata where available"
             ),
             None,
-            None,
         );
     }
     Ok(profiles)
 }
 
-/// Testable core for incremental isolation auditing over `HostAuthFileEntry` slices.
+/// Testable core for incremental proxy isolation auditing over `HostAuthFileEntry` slices.
 pub fn build_isolation_profiles_incremental<F>(
     entries: &[HostAuthFileEntry],
-    require_per_auth_ua: bool,
     include_non_active: bool,
     meta_cache: &mut HashMap<String, CachedAuthFileMeta>,
     mut fetch_json: F,
@@ -1074,13 +1012,12 @@ where
         proxy_route_key: String,
         proxy_host: String,
         proxy_invalid: bool,
-        user_agent: String,
+        has_legacy_user_agent: bool,
         read_error: bool,
     }
 
     let mut raw_list = Vec::with_capacity(entries.len());
     let mut proxy_owners: HashMap<String, Vec<String>> = HashMap::new();
-    let mut ua_counts: HashMap<String, usize> = HashMap::new();
 
     for entry in entries {
         let provider = if !entry.provider.is_empty() {
@@ -1093,11 +1030,11 @@ where
             && !entry.runtime_only
             && (include_non_active || (!entry.disabled && is_antigravity_provider(&provider)));
 
-        let (proxy_url, user_agent, read_error) = if !should_inspect {
+        let (proxy_url, has_legacy_user_agent, read_error) = if !should_inspect {
             if let Some(cached) = meta_cache.get(&entry.auth_index) {
-                (cached.proxy_url.clone(), cached.user_agent.clone(), false)
+                (cached.proxy_url.clone(), cached.has_legacy_user_agent, false)
             } else {
-                (String::new(), String::new(), false)
+                (String::new(), false, false)
             }
         } else {
             let cache_hit = has_valid_file_fingerprint(entry)
@@ -1107,7 +1044,7 @@ where
                         && cached.modtime == entry.modtime
                 });
             if cache_hit && let Some(cached) = meta_cache.get(&entry.auth_index) {
-                (cached.proxy_url.clone(), cached.user_agent.clone(), false)
+                (cached.proxy_url.clone(), cached.has_legacy_user_agent, false)
             } else {
                 match fetch_json(&entry.auth_index) {
                     Ok(doc) => {
@@ -1117,12 +1054,10 @@ where
                             .map(str::trim)
                             .unwrap_or("")
                             .to_string();
-                        let ua = doc
+                        let has_legacy_ua = doc
                             .get("user_agent")
                             .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("")
-                            .to_string();
+                            .is_some_and(|s| !s.trim().is_empty());
                         meta_cache.insert(
                             entry.auth_index.clone(),
                             CachedAuthFileMeta {
@@ -1130,19 +1065,17 @@ where
                                 size: entry.size,
                                 modtime: entry.modtime.clone(),
                                 proxy_url: proxy.clone(),
-                                user_agent: ua.clone(),
+                                has_legacy_user_agent: has_legacy_ua,
                             },
                         );
-                        (proxy, ua, false)
+                        (proxy, has_legacy_ua, false)
                     }
                     Err(_) => {
                         *read_errors = read_errors.saturating_add(1);
                         if let Some(prev) = meta_cache.get(&entry.auth_index) {
-                            // Retain last-known-good metadata on transient disk/RPC error
-                            // instead of falsely downgrading an isolated auth to missing_proxy.
-                            (prev.proxy_url.clone(), prev.user_agent.clone(), false)
+                            (prev.proxy_url.clone(), prev.has_legacy_user_agent, false)
                         } else {
-                            (String::new(), String::new(), true)
+                            (String::new(), false, true)
                         }
                     }
                 }
@@ -1165,9 +1098,6 @@ where
                 .or_default()
                 .push(owner_key);
         }
-        if !user_agent.is_empty() && !entry.disabled {
-            *ua_counts.entry(user_agent.to_ascii_lowercase()).or_insert(0) += 1;
-        }
 
         let mut normalized_entry = entry.clone();
         normalized_entry.provider = provider;
@@ -1176,7 +1106,7 @@ where
             proxy_route_key,
             proxy_host,
             proxy_invalid,
-            user_agent,
+            has_legacy_user_agent,
             read_error,
         });
     }
@@ -1193,10 +1123,7 @@ where
             proxy_owners
                 .get(&raw.proxy_route_key)
                 .map(|owners| {
-                    let count = owners
-                        .iter()
-                        .filter(|o| o.as_str() != id.as_str())
-                        .count();
+                    let count = owners.iter().filter(|o| o.as_str() != id.as_str()).count();
                     let sample = owners
                         .iter()
                         .filter(|o| o.as_str() != id.as_str())
@@ -1210,32 +1137,18 @@ where
             (0, Vec::new())
         };
 
-        let ua_unique = !raw.user_agent.is_empty()
-            && ua_counts
-                .get(&raw.user_agent.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0)
-                <= 1;
-
         let isolation_status = if raw.read_error {
-            "read_error".to_string()
+            "read_error"
         } else if raw.proxy_invalid {
-            "invalid_proxy".to_string()
+            "invalid_proxy"
         } else if !has_proxy {
-            "missing_proxy".to_string()
+            "missing_proxy"
         } else if proxy_shared_count > 0 {
-            "shared_proxy".to_string()
-        } else if raw.user_agent.is_empty() {
-            if require_per_auth_ua {
-                "missing_user_agent".to_string()
-            } else {
-                "isolated".to_string()
-            }
-        } else if !ua_unique {
-            "shared_user_agent".to_string()
+            "shared_proxy"
         } else {
-            "isolated".to_string()
-        };
+            "isolated"
+        }
+        .to_string();
 
         profiles.push(AuthIsolationProfile {
             id,
@@ -1253,34 +1166,12 @@ where
             proxy_host: raw.proxy_host,
             proxy_shared_count,
             proxy_shared_with,
-            user_agent: raw.user_agent,
-            user_agent_unique: ua_unique,
+            has_legacy_user_agent: raw.has_legacy_user_agent,
             isolation_status,
         });
     }
 
     profiles
-}
-
-pub fn build_isolation_profiles_from_entries<F>(
-    entries: &[HostAuthFileEntry],
-    require_per_auth_ua: bool,
-    mut fetch_json: F,
-) -> Result<Vec<AuthIsolationProfile>, String>
-where
-    F: FnMut(&str) -> Option<Value>,
-{
-    let mut cache = HashMap::new();
-    let mut read_errors = 0usize;
-    let profiles = build_isolation_profiles_incremental(
-        entries,
-        require_per_auth_ua,
-        true,
-        &mut cache,
-        |idx| fetch_json(idx).ok_or_else(|| "missing json".to_string()),
-        &mut read_errors,
-    );
-    Ok(profiles)
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -1417,24 +1308,12 @@ fn parse_strict_proxy_url(raw: &str) -> Option<(Url, String, u16)> {
         parsed.port_or_known_default()?
     };
 
-    // Ensure username is decodable to a fixed point (rejects deeply nested percent obfuscation).
     let _ = percent_decode_fixed_point(parsed.username().trim())?;
 
     Some((parsed, canonical_host, effective_port))
 }
 
-pub fn is_valid_proxy_setting(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("direct")
-        || trimmed.eq_ignore_ascii_case("none")
-    {
-        return true;
-    }
-    parse_strict_proxy_url(trimmed).is_some()
-}
-
-fn extract_clean_username(parsed: &Url, split_colon_without_password: bool) -> String {
+fn extract_clean_username(parsed: &Url) -> String {
     let raw_user = parsed.username().trim();
     if raw_user.is_empty() {
         return String::new();
@@ -1442,7 +1321,7 @@ fn extract_clean_username(parsed: &Url, split_colon_without_password: bool) -> S
     let Some(decoded) = percent_decode_fixed_point(raw_user) else {
         return String::new();
     };
-    if split_colon_without_password && parsed.password().is_none() {
+    if parsed.password().is_none() {
         decoded
             .split(':')
             .next()
@@ -1454,11 +1333,8 @@ fn extract_clean_username(parsed: &Url, split_colon_without_password: bool) -> S
     }
 }
 
-/// Computes a canonical proxy egress route key (`scheme://[username@]host:port`)
-/// with passwords stripped so multi-exit SOCKS5/HTTP gateways that route by username
-/// (e.g. sticky residential proxies or multi-WARP routers) are recognized as distinct routes.
-/// Unifies `socks5://` and `socks5h://`, explicit/default ports, trailing DNS dots,
-/// IPv6-mapped IPv4 addresses, and ASCII case.
+/// Computes a canonical proxy egress route key (`scheme://[username@]host:port`) with passwords
+/// stripped so multi-exit gateways that route by username are recognized as distinct egress routes.
 pub fn proxy_route_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1470,11 +1346,13 @@ pub fn proxy_route_key(raw: &str) -> String {
     let Some((parsed, canonical_host, effective_port)) = parse_strict_proxy_url(trimmed) else {
         return String::new();
     };
-    let scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
-        "socks5h" => "socks5".to_string(),
-        other => other.to_string(),
+    let lower_scheme = parsed.scheme().to_ascii_lowercase();
+    let scheme = if lower_scheme == "socks5h" {
+        "socks5"
+    } else {
+        lower_scheme.as_str()
     };
-    let username = extract_clean_username(&parsed, true).to_ascii_lowercase();
+    let username = extract_clean_username(&parsed).to_ascii_lowercase();
     if !username.is_empty() {
         format!("{scheme}://{username}@{canonical_host}:{effective_port}")
     } else {
@@ -1483,8 +1361,7 @@ pub fn proxy_route_key(raw: &str) -> String {
 }
 
 /// Formats a display-safe proxy identifier (`scheme://[masked-user@]host:port`) with passwords
-/// always stripped, all usernames unconditionally masked (preventing short token-as-username leaks),
-/// and malformed/unroutable URLs replaced by `<invalid-proxy-url>`.
+/// stripped, usernames masked, and malformed/unroutable URLs replaced by `<invalid-proxy-url>`.
 pub fn redact_proxy_host(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -1497,7 +1374,7 @@ pub fn redact_proxy_host(raw: &str) -> String {
         return "<invalid-proxy-url>".to_string();
     };
     let scheme = parsed.scheme().to_ascii_lowercase();
-    let username = extract_clean_username(&parsed, true);
+    let username = extract_clean_username(&parsed);
     if !username.is_empty() {
         let safe_user = mask_proxy_username(&username);
         return format!("{scheme}://{safe_user}@{canonical_host}:{effective_port}");
