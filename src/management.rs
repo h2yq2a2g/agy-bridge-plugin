@@ -128,6 +128,8 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
         outcomes_applied,
         outcomes_superseded,
         outcomes_unbound,
+        credentials_blocked,
+        web_search_normalized,
         stats_by_id,
     ) = rt.with_advisor(|advisor| {
         let profiles = fresh_profiles.unwrap_or_else(|| advisor.cached_isolation_profiles_cloned());
@@ -156,6 +158,8 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
             advisor.total_outcomes_applied,
             advisor.total_outcomes_superseded,
             advisor.total_outcomes_unbound,
+            advisor.total_credentials_blocked,
+            advisor.total_web_search_normalized,
             stats_by_id,
         )
     });
@@ -286,6 +290,8 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "outcomes_applied": outcomes_applied,
                 "outcomes_superseded": outcomes_superseded,
                 "outcomes_unbound": outcomes_unbound,
+                "credentials_blocked": credentials_blocked,
+                "web_search_normalized": web_search_normalized,
             },
             "summary": {
                 "total_credentials": profiles.len(),

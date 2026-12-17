@@ -11,9 +11,9 @@ use serde_json::Value;
 use url::Url;
 
 use crate::abi::{
-    HostAuthFileEntry, HostAuthGetRequest, HostAuthGetResponse, HostAuthListResponse,
+    HeaderMap, HostAuthFileEntry, HostAuthGetRequest, HostAuthGetResponse, HostAuthListResponse,
     METHOD_HOST_AUTH_GET, METHOD_HOST_AUTH_LIST, RequestCompletion, RequestInterceptRequest,
-    SchedulerAuthCandidate, SchedulerPickRequest, SchedulerPickResponse,
+    RequestInterceptResponse, SchedulerAuthCandidate, SchedulerPickRequest, SchedulerPickResponse,
     SessionBindingOutcomeEvent, UsageRecord, host_call_json, host_log,
 };
 use crate::config::PluginConfig;
@@ -186,11 +186,14 @@ pub struct AdvisorState {
     max_seen_candidates: usize,
     tie_break_seed: u64,
     last_no_isolated_warn: Option<Instant>,
+    last_blocked_warn: Option<Instant>,
     pub total_advice_calls: u64,
     pub total_advice_handled: u64,
     pub total_outcomes_applied: u64,
     pub total_outcomes_superseded: u64,
     pub total_outcomes_unbound: u64,
+    pub total_credentials_blocked: u64,
+    pub total_web_search_normalized: u64,
 }
 
 impl Default for AdvisorState {
@@ -207,11 +210,14 @@ impl Default for AdvisorState {
             max_seen_candidates: 0,
             tie_break_seed: generate_tie_break_seed(),
             last_no_isolated_warn: None,
+            last_blocked_warn: None,
             total_advice_calls: 0,
             total_advice_handled: 0,
             total_outcomes_applied: 0,
             total_outcomes_superseded: 0,
             total_outcomes_unbound: 0,
+            total_credentials_blocked: 0,
+            total_web_search_normalized: 0,
         }
     }
 }
@@ -232,11 +238,97 @@ impl AdvisorState {
         self.max_seen_candidates = 0;
         self.tie_break_seed = generate_tie_break_seed();
         self.last_no_isolated_warn = None;
+        self.last_blocked_warn = None;
         self.total_advice_calls = 0;
         self.total_advice_handled = 0;
         self.total_outcomes_applied = 0;
         self.total_outcomes_superseded = 0;
         self.total_outcomes_unbound = 0;
+        self.total_credentials_blocked = 0;
+        self.total_web_search_normalized = 0;
+    }
+
+    /// Outbound fail-closed proxy guard executed inside `request.intercept_after` before CPA dials Google.
+    ///
+    /// Rejects only credentials positively verified as Antigravity with `missing_proxy` / `invalid_proxy`
+    /// (and `shared_proxy` when `block_shared_proxy_antigravity_auths` is enabled) using
+    /// `TerminateScope: "credential"` so CPA immediately advances to the next clean credential or
+    /// aborts with HTTP 503 instead of failing open onto the bare host IP.
+    pub fn check_outbound_proxy_guard(
+        &mut self,
+        req: &RequestInterceptRequest,
+        cfg: &PluginConfig,
+    ) -> Option<(RequestInterceptResponse, Option<String>)> {
+        if !cfg.block_unproxied_antigravity_auths && !cfg.block_shared_proxy_antigravity_auths {
+            return None;
+        }
+        if !req.to_format.is_empty() && !is_antigravity_provider(&req.to_format) {
+            return None;
+        }
+        let auth_id = extract_selected_auth_id(req.metadata.as_ref())?;
+        let profile = self.isolation_cache.profiles_by_id.get(&auth_id)?;
+        if !is_antigravity_provider(&profile.provider) {
+            return None;
+        }
+        if profile.isolation_status == "read_error" {
+            return None;
+        }
+
+        let block_reason: Option<&'static str> = if cfg.block_unproxied_antigravity_auths
+            && profile.proxy_invalid
+        {
+            Some("invalid_proxy")
+        } else if cfg.block_unproxied_antigravity_auths && !profile.has_proxy {
+            Some("missing_proxy")
+        } else if cfg.block_shared_proxy_antigravity_auths && profile.proxy_shared_count > 0 {
+            Some("shared_proxy")
+        } else {
+            None
+        };
+
+        let reason = block_reason?;
+        self.total_credentials_blocked = self.total_credentials_blocked.saturating_add(1);
+
+        let now = Instant::now();
+        let warn_msg = if self
+            .last_blocked_warn
+            .is_none_or(|ts| now.saturating_duration_since(ts) >= NO_ISOLATED_WARN_INTERVAL)
+        {
+            self.last_blocked_warn = Some(now);
+            Some(format!(
+                "agy-bridge-plugin: fail-closed blocked Antigravity credential '{auth_id}' ({reason}) before outbound dial to Google"
+            ))
+        } else {
+            None
+        };
+
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            "Content-Type".to_string(),
+            vec!["application/json; charset=utf-8".to_string()],
+        );
+        let body = serde_json::to_vec(&serde_json::json!({
+            "error": {
+                "code": 503,
+                "message": format!("blocked antigravity credential with {reason} (fail-closed proxy isolation guard)"),
+                "status": "UNAVAILABLE"
+            }
+        }))
+        .unwrap_or_else(|_| b"{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}".to_vec());
+
+        Some((
+            RequestInterceptResponse {
+                headers: None,
+                body: None,
+                clear_headers: Vec::new(),
+                terminate: true,
+                terminate_scope: "credential".to_string(),
+                status_code: 503,
+                response_headers: Some(resp_headers),
+                response_body: Some(body),
+            },
+            warn_msg,
+        ))
     }
 
     pub fn record_request_after(&mut self, req: &RequestInterceptRequest) {

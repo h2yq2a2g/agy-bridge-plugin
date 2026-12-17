@@ -42,6 +42,20 @@ pub struct PluginConfig {
     /// Prefer credentials configured with a dedicated (non-shared) `proxy_url`.
     pub prefer_isolated_proxy_auths: bool,
 
+    /// Fail-closed outbound guard: block any selected Antigravity credential whose `proxy_url`
+    /// is missing or malformed (`<invalid-proxy-url>`) inside `request.intercept_after` via
+    /// `TerminateScope: "credential"` before CPA can fail open to the bare host IP.
+    pub block_unproxied_antigravity_auths: bool,
+
+    /// Optional stricter fail-closed guard: also reject Antigravity credentials sharing a
+    /// proxy route with another active credential inside `request.intercept_after`.
+    pub block_shared_proxy_antigravity_auths: bool,
+
+    /// Promote dedicated Gemini `/v1beta/models` Google Search grounding requests (carrying
+    /// `googleSearch` / `googleSearchRetrieval` without `functionDeclarations`) to native
+    /// Antigravity `requestType: "web_search"` via `request.normalize`.
+    pub normalize_gemini_web_search: bool,
+
     /// Flag credentials without a per-file `user_agent` override as `missing_user_agent`.
     /// Leave false (default) when using CPA's native `oauth.providers.antigravity.user-agent-platform`
     /// so CPA's built-in Hub version auto-updater keeps User-Agent versions fresh automatically.
@@ -60,6 +74,9 @@ impl Default for PluginConfig {
             max_in_flight_per_auth: 2,
             session_spread_window_sec: 120,
             prefer_isolated_proxy_auths: true,
+            block_unproxied_antigravity_auths: true,
+            block_shared_proxy_antigravity_auths: false,
+            normalize_gemini_web_search: true,
             require_per_auth_user_agent: false,
         }
     }
@@ -188,6 +205,27 @@ pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
                     description: "Prefer credentials with a dedicated non-shared proxy_url during new session assignment.".to_string(),
                 },
                 ConfigField {
+                    name: "block_unproxied_antigravity_auths".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(true)),
+                    enum_values: Vec::new(),
+                    description: "Fail-closed outbound guard: reject Antigravity credentials with missing or invalid proxy_url in request.intercept_after before CPA dials Google.".to_string(),
+                },
+                ConfigField {
+                    name: "block_shared_proxy_antigravity_auths".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(false)),
+                    enum_values: Vec::new(),
+                    description: "Stricter fail-closed outbound guard: also reject Antigravity credentials sharing a proxy route with another credential.".to_string(),
+                },
+                ConfigField {
+                    name: "normalize_gemini_web_search".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(true)),
+                    enum_values: Vec::new(),
+                    description: "Promote dedicated Gemini /v1beta/models Google Search requests (without functionDeclarations) to native Antigravity requestType=web_search.".to_string(),
+                },
+                ConfigField {
                     name: "require_per_auth_user_agent".to_string(),
                     field_type: "boolean".to_string(),
                     default: Some(json!(false)),
@@ -197,6 +235,7 @@ pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
             ],
         },
         capabilities: RpcCapabilities {
+            request_normalizer: true,
             request_interceptor: true,
             request_interceptor_omit_body_before: effective_schema >= 7,
             request_interceptor_omit_body_after: effective_schema >= 7,

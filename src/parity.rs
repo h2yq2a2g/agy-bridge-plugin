@@ -3,9 +3,10 @@
 use serde_json::{Map, Value};
 
 use crate::abi::{
-    HeaderMap, RequestInterceptRequest, RequestInterceptResponse, ResponseInterceptRequest,
-    ResponseInterceptResponse, STREAM_CHUNK_HEADER_INIT_INDEX, StreamChunkInterceptRequest,
-    StreamChunkInterceptResponse, header_first, is_agy_bridge_request,
+    HeaderMap, PayloadResponse, RequestInterceptRequest, RequestInterceptResponse,
+    RequestTransformRequest, ResponseInterceptRequest, ResponseInterceptResponse,
+    STREAM_CHUNK_HEADER_INIT_INDEX, StreamChunkInterceptRequest, StreamChunkInterceptResponse,
+    header_first, is_agy_bridge_request,
 };
 use crate::catalog::strip_models_prefix;
 use crate::config::PluginConfig;
@@ -65,7 +66,124 @@ pub fn intercept_request_before(req: &RequestInterceptRequest) -> RequestInterce
         },
         body: None,
         clear_headers,
+        ..RequestInterceptResponse::default()
     }
+}
+
+/// Normalizes outbound Gemini -> Antigravity translated envelopes (`request.normalize`):
+/// promotes dedicated Google Search grounding requests (containing `googleSearch` or
+/// `googleSearchRetrieval` without `functionDeclarations`) to native Antigravity
+/// `requestType: "web_search"`, matching CPA's Claude/OpenAI Antigravity translators.
+///
+/// Uses a zero-allocation byte scan so normal chat/agent payloads skip JSON parsing completely.
+pub fn normalize_antigravity_request(
+    req: &RequestTransformRequest,
+    cfg: &PluginConfig,
+) -> Option<PayloadResponse> {
+    if !cfg.normalize_gemini_web_search {
+        return None;
+    }
+    if !req.from_format.eq_ignore_ascii_case("gemini")
+        || !req.to_format.eq_ignore_ascii_case("antigravity")
+    {
+        return None;
+    }
+    if req.body.is_empty() || req.model.to_ascii_lowercase().contains("image") {
+        return None;
+    }
+    let mentions_search = contains_bytes(&req.body, b"googleSearch")
+        || contains_bytes(&req.body, b"google_search");
+    if !mentions_search {
+        return None;
+    }
+
+    let mut root: Value = serde_json::from_slice(&req.body).ok()?;
+    let root_obj = root.as_object_mut()?;
+
+    // Respect any explicit top-level `requestType` / `request_type`.
+    let has_explicit_req_type = root_obj
+        .get("requestType")
+        .or_else(|| root_obj.get("request_type"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_explicit_req_type {
+        return None;
+    }
+
+    let request_obj = root_obj.get_mut("request")?.as_object_mut()?;
+    let tools = request_obj.get_mut("tools")?.as_array_mut()?;
+
+    let mut has_search_tool = false;
+    let mut has_function_declarations = false;
+    for tool in tools.iter() {
+        let Some(tool_obj) = tool.as_object() else {
+            continue;
+        };
+        if tool_obj.contains_key("googleSearch")
+            || tool_obj.contains_key("google_search")
+            || tool_obj.contains_key("googleSearchRetrieval")
+            || tool_obj.contains_key("google_search_retrieval")
+        {
+            has_search_tool = true;
+        }
+        for decl_key in ["functionDeclarations", "function_declarations"] {
+            if tool_obj
+                .get(decl_key)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                has_function_declarations = true;
+            }
+        }
+    }
+
+    // Antigravity only supports native search in dedicated `web_search` envelopes and
+    // rejects envelopes mixing `googleSearch` with callable `functionDeclarations`.
+    if !has_search_tool || has_function_declarations {
+        return None;
+    }
+
+    // Canonicalize snake_case search keys to camelCase so CPA's executor & Google proto match natively.
+    for tool in tools.iter_mut() {
+        if let Some(tool_obj) = tool.as_object_mut() {
+            if !tool_obj.contains_key("googleSearch")
+                && let Some(val) = tool_obj.remove("google_search")
+            {
+                tool_obj.insert("googleSearch".to_string(), val);
+            }
+            if !tool_obj.contains_key("googleSearchRetrieval")
+                && let Some(val) = tool_obj.remove("google_search_retrieval")
+            {
+                tool_obj.insert("googleSearchRetrieval".to_string(), val);
+            }
+        }
+    }
+
+    // Strip any conflicting functionCallingConfig inside toolConfig on dedicated web_search requests.
+    let mut remove_tool_config = false;
+    if let Some(tc) = request_obj
+        .get_mut("toolConfig")
+        .and_then(Value::as_object_mut)
+    {
+        tc.remove("functionCallingConfig");
+        tc.remove("function_calling_config");
+        if tc.is_empty() {
+            remove_tool_config = true;
+        }
+    }
+    if remove_tool_config {
+        request_obj.remove("toolConfig");
+    }
+
+    root_obj.insert(
+        "requestType".to_string(),
+        Value::String("web_search".to_string()),
+    );
+
+    let encoded = serde_json::to_vec(&root).ok()?;
+    Some(PayloadResponse {
+        body: Some(encoded),
+    })
 }
 
 /// Cleans non-streaming Gemini execution JSON responses for Google wire parity.

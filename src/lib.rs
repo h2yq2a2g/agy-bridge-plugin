@@ -21,17 +21,19 @@ use crate::abi::{
     ABI_VERSION, CliproxyBuffer, CliproxyHostApi, CliproxyPluginApi, METHOD_MANAGEMENT_HANDLE,
     METHOD_MANAGEMENT_REGISTER, METHOD_PLUGIN_QUIESCE, METHOD_PLUGIN_RECONFIGURE,
     METHOD_PLUGIN_REGISTER, METHOD_PLUGIN_SHUTDOWN, METHOD_REQUEST_COMPLETE,
-    METHOD_REQUEST_INTERCEPT_AFTER, METHOD_REQUEST_INTERCEPT_BEFORE,
+    METHOD_REQUEST_INTERCEPT_AFTER, METHOD_REQUEST_INTERCEPT_BEFORE, METHOD_REQUEST_NORMALIZE,
     METHOD_RESPONSE_INTERCEPT_AFTER, METHOD_RESPONSE_INTERCEPT_STREAM_CHUNK, METHOD_SCHEDULER_PICK,
     METHOD_SESSION_BINDING_OUTCOME, METHOD_USAGE_HANDLE, ManagementRequest, RequestCompletion,
-    RequestInterceptRequest, ResponseInterceptRequest, RpcLifecycleRequest, SchedulerPickRequest,
-    SessionBindingOutcomeEvent, StreamChunkInterceptRequest, UsageRecord, c_str_to_str,
-    clear_host_api, err_envelope_bytes, free_buffer, host_log, install_host_api,
-    is_agy_bridge_request, ok_envelope_bytes, write_buffer,
+    RequestInterceptRequest, RequestTransformRequest, ResponseInterceptRequest,
+    RpcLifecycleRequest, SchedulerPickRequest, SessionBindingOutcomeEvent,
+    StreamChunkInterceptRequest, UsageRecord, c_str_to_str, clear_host_api, err_envelope_bytes,
+    free_buffer, host_log, install_host_api, is_agy_bridge_request, ok_envelope_bytes,
+    write_buffer,
 };
 use crate::advisor::{
     AdvisorState, AuthIsolationProfile, CachedAuthFileMeta, build_profile_map,
     fetch_live_isolation_profiles_incremental, has_multiple_antigravity_candidates,
+    is_antigravity_provider,
 };
 use crate::catalog::AllowedModelsCache;
 use crate::config::{
@@ -464,6 +466,24 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             EMPTY_OK_ENVELOPE.to_vec()
         }
 
+        METHOD_REQUEST_NORMALIZE => {
+            let req: RequestTransformRequest = match decode_or_default(request) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            let cfg = rt.config_snapshot();
+            match parity::normalize_antigravity_request(&req, &cfg) {
+                Some(resp) => {
+                    rt.with_advisor(|advisor| {
+                        advisor.total_web_search_normalized =
+                            advisor.total_web_search_normalized.saturating_add(1);
+                    });
+                    ok_envelope_bytes(resp)
+                }
+                None => EMPTY_OK_ENVELOPE.to_vec(),
+            }
+        }
+
         METHOD_REQUEST_INTERCEPT_BEFORE => {
             let req: RequestInterceptRequest = match decode_or_default(request) {
                 Ok(v) => v,
@@ -483,6 +503,20 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             };
             if !req.request_id.is_empty() && is_agy_bridge_request(req.headers.as_ref()) {
                 rt.mark_bridge_request(&req.request_id);
+            }
+            let cfg = rt.config_snapshot();
+            if (cfg.block_unproxied_antigravity_auths || cfg.block_shared_proxy_antigravity_auths)
+                && (req.to_format.is_empty() || is_antigravity_provider(&req.to_format))
+            {
+                rt.refresh_isolation_cache_if_stale(&cfg);
+                if let Some((block_resp, warn_msg)) =
+                    rt.with_advisor(|advisor| advisor.check_outbound_proxy_guard(&req, &cfg))
+                {
+                    if let Some(msg) = warn_msg {
+                        host_log("warn", &msg, None, None);
+                    }
+                    return ok_envelope_bytes(block_resp);
+                }
             }
             rt.with_advisor(|advisor| advisor.record_request_after(&req));
             EMPTY_OK_ENVELOPE.to_vec()
@@ -2052,5 +2086,184 @@ mod tests {
         )
         .expect("utf8");
         assert_eq!(out.matches("\"modelVersion\":\"gemini-3-flash\"").count(), 2);
+    }
+
+    #[test]
+    fn outbound_proxy_guard_blocks_missing_and_invalid_proxy_with_credential_scope() {
+        let rt = PluginRuntime::default();
+        let make_profile = |id: &str, provider: &str, has_proxy: bool, proxy_invalid: bool, shared: usize, status: &str| {
+            AuthIsolationProfile {
+                id: id.to_string(),
+                auth_index: id.to_string(),
+                name: format!("{id}.json"),
+                provider: provider.to_string(),
+                label: String::new(),
+                email: String::new(),
+                status: "active".to_string(),
+                disabled: false,
+                unavailable: false,
+                priority: 0,
+                has_proxy,
+                proxy_invalid,
+                proxy_host: String::new(),
+                proxy_shared_count: shared,
+                proxy_shared_with: Vec::new(),
+                user_agent: String::new(),
+                user_agent_unique: false,
+                isolation_status: status.to_string(),
+            }
+        };
+        rt.with_advisor(|advisor| {
+            advisor.set_isolation_profiles_for_test(vec![
+                make_profile("agy-missing", "antigravity", false, false, 0, "missing_proxy"),
+                make_profile("agy-invalid", "antigravity", false, true, 0, "invalid_proxy"),
+                make_profile("agy-shared", "antigravity", true, false, 2, "shared_proxy"),
+                make_profile("agy-isolated", "antigravity", true, false, 0, "isolated"),
+                make_profile("agy-read-err", "antigravity", false, false, 0, "read_error"),
+                make_profile("codex-no-proxy", "codex", false, false, 0, "missing_proxy"),
+            ]);
+        });
+
+        // 1. Missing & invalid proxy Antigravity auths are hard-blocked with TerminateScope=credential (no in_flight leak!)
+        for bad_id in ["agy-missing", "agy-invalid"] {
+            let after = json!({
+                "RequestID": format!("req-{bad_id}"),
+                "ToFormat": "antigravity",
+                "Metadata": { "selected_auth_id": bad_id }
+            });
+            let env = decode_envelope(&dispatch_with_runtime(
+                &rt,
+                METHOD_REQUEST_INTERCEPT_AFTER,
+                &serde_json::to_vec(&after).expect("encode"),
+            ));
+            assert_eq!(env["ok"], true);
+            assert_eq!(env["result"]["Terminate"], true);
+            assert_eq!(env["result"]["TerminateScope"], "credential");
+            assert_eq!(env["result"]["StatusCode"], 503);
+            assert!(rt.with_advisor(|a| !a.auth_stats.contains_key(bad_id)));
+        }
+        assert_eq!(rt.with_advisor(|a| a.total_credentials_blocked), 2);
+
+        // 2. Isolated, read_error, uncached, shared (by default), and non-antigravity auths pass cleanly:
+        for ok_case in [
+            ("agy-isolated", "antigravity"),
+            ("agy-shared", "antigravity"),
+            ("agy-read-err", "antigravity"),
+            ("agy-uncached-new", "antigravity"),
+            ("codex-no-proxy", "codex"),
+        ] {
+            let after = json!({
+                "RequestID": format!("req-ok-{}", ok_case.0),
+                "ToFormat": ok_case.1,
+                "Metadata": { "selected_auth_id": ok_case.0 }
+            });
+            let env = decode_envelope(&dispatch_with_runtime(
+                &rt,
+                METHOD_REQUEST_INTERCEPT_AFTER,
+                &serde_json::to_vec(&after).expect("encode"),
+            ));
+            assert_eq!(env["ok"], true);
+            assert!(env["result"].get("Terminate").is_none());
+        }
+
+        // 3. When block_shared_proxy_antigravity_auths=true, shared_proxy is also terminated:
+        rt.set_config(PluginConfig {
+            block_shared_proxy_antigravity_auths: true,
+            ..PluginConfig::default()
+        });
+        let shared_after = json!({
+            "RequestID": "req-shared-blocked",
+            "ToFormat": "antigravity",
+            "Metadata": { "selected_auth_id": "agy-shared" }
+        });
+        let env_shared = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_REQUEST_INTERCEPT_AFTER,
+            &serde_json::to_vec(&shared_after).expect("encode"),
+        ));
+        assert_eq!(env_shared["result"]["Terminate"], true);
+        assert_eq!(env_shared["result"]["TerminateScope"], "credential");
+    }
+
+    #[test]
+    fn request_normalize_promotes_gemini_google_search_to_native_web_search_and_skips_mixed_or_chat() {
+        let rt = PluginRuntime::default();
+
+        // 1. Dedicated google_search request -> promoted to requestType="web_search", snake_case normalized, toolConfig cleaned:
+        let ws_body = json!({
+            "project": "",
+            "model": "gemini-3-flash",
+            "request": {
+                "contents": [{ "role": "user", "parts": [{ "text": "latest rust release" }] }],
+                "tools": [{ "google_search": {} }],
+                "toolConfig": { "functionCallingConfig": { "mode": "AUTO" } }
+            }
+        });
+        let ws_req = json!({
+            "FromFormat": "gemini",
+            "ToFormat": "antigravity",
+            "Model": "gemini-3-flash",
+            "Stream": true,
+            "Body": BASE64.encode(serde_json::to_vec(&ws_body).expect("encode")),
+        });
+        let env = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_REQUEST_NORMALIZE,
+            &serde_json::to_vec(&ws_req).expect("encode"),
+        ));
+        assert_eq!(env["ok"], true);
+        let decoded = BASE64
+            .decode(env["result"]["Body"].as_str().expect("rewritten body"))
+            .expect("b64");
+        let parsed: Value = serde_json::from_slice(&decoded).expect("json");
+        assert_eq!(parsed["requestType"], "web_search");
+        assert!(parsed["request"]["tools"][0].get("googleSearch").is_some());
+        assert!(parsed["request"]["tools"][0].get("google_search").is_none());
+        assert!(parsed["request"].get("toolConfig").is_none());
+        assert_eq!(rt.with_advisor(|a| a.total_web_search_normalized), 1);
+
+        // 2. Mixed googleSearch + functionDeclarations -> MUST NOT set web_search (Google rejects mixed envelopes):
+        let mixed_body = json!({
+            "project": "",
+            "model": "gemini-3-flash",
+            "request": {
+                "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
+                "tools": [
+                    { "googleSearch": {} },
+                    { "functionDeclarations": [{ "name": "read_file" }] }
+                ]
+            }
+        });
+        let mixed_req = json!({
+            "FromFormat": "gemini",
+            "ToFormat": "antigravity",
+            "Model": "gemini-3-flash",
+            "Body": BASE64.encode(serde_json::to_vec(&mixed_body).expect("encode")),
+        });
+        let env_mixed = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_REQUEST_NORMALIZE,
+            &serde_json::to_vec(&mixed_req).expect("encode"),
+        ));
+        assert!(env_mixed["result"].get("Body").is_none());
+
+        // 3. Normal chat without search tools -> fast-path skip (zero body returned):
+        let chat_body = json!({
+            "project": "",
+            "model": "gemini-3-flash",
+            "request": { "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }] }
+        });
+        let chat_req = json!({
+            "FromFormat": "gemini",
+            "ToFormat": "antigravity",
+            "Model": "gemini-3-flash",
+            "Body": BASE64.encode(serde_json::to_vec(&chat_body).expect("encode")),
+        });
+        let env_chat = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_REQUEST_NORMALIZE,
+            &serde_json::to_vec(&chat_req).expect("encode"),
+        ));
+        assert!(env_chat["result"].get("Body").is_none());
     }
 }

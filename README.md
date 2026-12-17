@@ -13,11 +13,13 @@ Native **CLIProxyAPI (v8.1.29+, Plugin Schema v15)** dynamic-library plugin writ
    - Strips CPA-internal `cpaUsageMetadata` / `cpa_usage_metadata` keys from non-streaming JSON responses and SSE chunks while leaving `thoughtSignature`, `candidates`, `usageMetadata`, and `responseId` byte-for-byte intact.
    - Clean SSE chunks skip JSON parsing entirely.
 
-3. **Session Continuity & Multi-Auth Isolation Optimization**
-   - Normalizes `X-Conversation-Id` → `X-Session-Id` before CPA credential selection, guards against self-referential `X-Parent-Session-Id`, and strips `agy-bridge` diagnostic headers (`X-Agy-Bridge-*`) so they never leak to upstream Google endpoints.
+3. **Outbound Google Hardening, Session Continuity & Multi-Auth Isolation**
+   - Normalizes `X-Conversation-Id` → `X-Session-Id` before CPA credential selection, guards against self-referential `X-Parent-Session-Id`, and strips `agy-bridge` diagnostic headers (`X-Agy-Bridge*`) so they never leak to upstream Google endpoints.
+   - **Fail-Closed Outbound Proxy Guard (`request.intercept_after`):** Rejects any selected Antigravity credential with a missing or malformed `proxy_url` via `TerminateScope: "credential"` (HTTP 503) *before* CPA can fail open to the bare host IP, letting CPA advance immediately to the next isolated credential (zero-copy, `omit_body_after: true`).
+   - **Native `web_search` Envelope Normalization (`request.normalize`):** Promotes dedicated Gemini `/v1beta/models` Google Search grounding requests (`googleSearch` / `googleSearchRetrieval` without `functionDeclarations`) to native Antigravity `requestType: "web_search"`, matching CPA's Claude/OpenAI Antigravity translators while skipping normal chat requests via a zero-parse byte scan.
    - Implements CPA Schema v14/v15 **`SessionBindingAdvisor`** + **`SessionBindingOutcomeObserver`**:
      - Warm session hits stay 100% native inside CPA (`session-affinity` + `session-affinity-subagents`) with zero RPC overhead.
-     - When assigning a *new* or *replacement* Antigravity session binding, the advisor spreads sessions across distinct credentials, respects per-auth soft concurrency (`max_in_flight_per_auth`), avoids credentials with recent upstream 429/403/5xx errors, and prioritizes credentials with dedicated non-shared `proxy_url` + unique `user_agent`.
+     - When assigning a *new* or *replacement* Antigravity session binding, the advisor strictly tiers isolated proxy credentials above shared/missing/invalid proxies, spreads sessions across distinct credentials, respects per-auth soft concurrency (`max_in_flight_per_auth`), and penalizes recent `401`/`403`/`407`/`429`/`5xx` failures.
 
 4. **Read-Only Multi-Auth Isolation Audit (Management API)**
    - CPA isolates TCP/TLS connection pools per auth (`proxy_url` + `auth.ID`) and resolves platform `user_agent` via `oauth.providers.antigravity.user-agent-platform`.

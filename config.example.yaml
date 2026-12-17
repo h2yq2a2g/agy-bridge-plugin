@@ -74,6 +74,16 @@ plugins:
       # Prefer credentials that have their own non-shared proxy_url route.
       prefer_isolated_proxy_auths: true
 
+      # Fail-closed outbound guard: reject Antigravity credentials with missing/invalid proxy_url
+      # in request.intercept_after (TerminateScope=credential) before CPA can fail open to bare host IP.
+      block_unproxied_antigravity_auths: true
+
+      # Optional stricter guard: also reject Antigravity credentials sharing a proxy route with another auth.
+      block_shared_proxy_antigravity_auths: false
+
+      # Promote dedicated Gemini /v1beta/models Google Search requests to native Antigravity requestType=web_search.
+      normalize_gemini_web_search: true
+
       # Leave false (default) when using CPA's native oauth.providers.antigravity.user-agent-platform.
       # Set true only if you require explicit per-auth user_agent overrides inside each auth JSON.
       require_per_auth_user_agent: false

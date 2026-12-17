@@ -19,6 +19,7 @@ pub const METHOD_PLUGIN_RECONFIGURE: &str = "plugin.reconfigure";
 pub const METHOD_PLUGIN_QUIESCE: &str = "plugin.quiesce";
 pub const METHOD_PLUGIN_SHUTDOWN: &str = "plugin.shutdown";
 
+pub const METHOD_REQUEST_NORMALIZE: &str = "request.normalize";
 pub const METHOD_REQUEST_INTERCEPT_BEFORE: &str = "request.intercept_before";
 pub const METHOD_REQUEST_INTERCEPT_AFTER: &str = "request.intercept_after";
 pub const METHOD_REQUEST_COMPLETE: &str = "request.complete";
@@ -424,6 +425,8 @@ pub struct ConfigField {
 
 #[derive(Debug, Default, Serialize)]
 pub struct RpcCapabilities {
+    #[serde(skip_serializing_if = "is_false")]
+    pub request_normalizer: bool,
     pub request_interceptor: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub request_interceptor_omit_body_before: bool,
@@ -473,6 +476,31 @@ pub struct RequestInterceptRequest {
     pub host_callback_id: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct RequestTransformRequest {
+    #[serde(rename = "FromFormat", default)]
+    pub from_format: String,
+    #[serde(rename = "ToFormat", default)]
+    pub to_format: String,
+    #[serde(rename = "Model", default)]
+    pub model: String,
+    #[serde(rename = "Stream", default)]
+    pub stream: bool,
+    #[serde(rename = "Body", default, with = "base64_bytes")]
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct PayloadResponse {
+    #[serde(
+        rename = "Body",
+        default,
+        with = "base64_opt_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub body: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct RequestInterceptResponse {
     #[serde(rename = "Headers", skip_serializing_if = "Option::is_none")]
@@ -486,6 +514,25 @@ pub struct RequestInterceptResponse {
     pub body: Option<Vec<u8>>,
     #[serde(rename = "ClearHeaders", skip_serializing_if = "Vec::is_empty")]
     pub clear_headers: Vec<String>,
+    #[serde(rename = "Terminate", skip_serializing_if = "is_false")]
+    pub terminate: bool,
+    #[serde(rename = "TerminateScope", skip_serializing_if = "String::is_empty")]
+    pub terminate_scope: String,
+    #[serde(rename = "StatusCode", skip_serializing_if = "is_zero_i32")]
+    pub status_code: i32,
+    #[serde(rename = "ResponseHeaders", skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<HeaderMap>,
+    #[serde(
+        rename = "ResponseBody",
+        default,
+        with = "base64_opt_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_body: Option<Vec<u8>>,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Default, Deserialize)]
