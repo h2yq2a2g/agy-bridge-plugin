@@ -20,7 +20,7 @@ use crate::abi::{
 use crate::config::PluginConfig;
 
 const ACTIVE_REQUEST_TTL: Duration = Duration::from_secs(30 * 60);
-const FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
+const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const CORRELATION_TTL: Duration = Duration::from_secs(5 * 60);
 const ISOLATION_CACHE_TTL: Duration = Duration::from_secs(180);
 const ISOLATION_ERROR_BACKOFF: Duration = Duration::from_secs(15);

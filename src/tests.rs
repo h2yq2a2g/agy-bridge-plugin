@@ -726,9 +726,15 @@ fn inflight_eviction_retry_and_single_failure_counting_are_exact() {
     );
     rt.with_advisor(|a| {
         assert_eq!(a.auth_stats["auth-1"].in_flight, 1);
+        let now = std::time::Instant::now();
+        assert_eq!(a.auth_stats["auth-1"].recent_failure_count_ro(now), 1);
         assert_eq!(
-            a.auth_stats["auth-1"].recent_failure_count_ro(std::time::Instant::now()),
+            a.auth_stats["auth-1"].recent_failure_count_ro(now + std::time::Duration::from_secs(9 * 60)),
             1
+        );
+        assert_eq!(
+            a.auth_stats["auth-1"].recent_failure_count_ro(now + std::time::Duration::from_secs(10 * 60 + 1)),
+            0
         );
     });
 }
