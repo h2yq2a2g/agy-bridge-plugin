@@ -1106,7 +1106,6 @@ fn request_normalize_promotes_google_search_skips_mixed_chat_and_non_gemini_lazi
 
 #[test]
 fn catalog_enrichment_injects_exact_thinking_levels_and_converts_budget_models() {
-    use std::collections::HashMap;
     use crate::catalog::{
         ThinkingCatalog, ThinkingLookup, ThinkingSpec, embedded_thinking_catalog,
         resolve_thinking_levels, rewrite_model_list_bytes_with_catalog,
@@ -1133,7 +1132,6 @@ fn catalog_enrichment_injects_exact_thinking_levels_and_converts_budget_models()
         resolve_thinking_levels(&ThinkingSpec {
             min: 0,
             max: 24_576,
-            zero_allowed: true,
             ..Default::default()
         }),
         vec!["minimal", "low", "medium", "high"]
@@ -1271,4 +1269,184 @@ fn catalog_enrichment_injects_exact_thinking_levels_and_converts_budget_models()
         narrowed_json["models"][0]["supportedThinkingLevels"],
         json!(["low", "high"])
     );
+}
+
+#[test]
+fn plugin_audit_regressions_source_format_object_thinking_paren_suffixes_and_cache() {
+    use crate::abi::{HostAuthModelsResponse, HostHttpResponse};
+    use crate::catalog::{
+        ThinkingCatalog, ThinkingCatalogCache, ThinkingLookup, embedded_thinking_catalog,
+        has_effort_suffix, rewrite_model_list_bytes_with_catalog,
+    };
+
+    // 1. Non-Gemini model lists (openai/claude) are skipped untouched.
+    let rt = PluginRuntime::default();
+    let openai_req = json!({
+        "Kind": "model_list",
+        "SourceFormat": "openai",
+        "Body": BASE64.encode(br#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#)
+    });
+    let openai_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_RESPONSE_INTERCEPT_AFTER,
+        &serde_json::to_vec(&openai_req).expect("encode"),
+    ));
+    assert_eq!(openai_env["ok"], true);
+    assert!(openai_env["result"].get("Body").is_none());
+
+    // 2. Object-form `thinking` metadata is preserved; parenthesized suffixes handled accurately;
+    //    empty `models/` skipped; prefixed unknown models infer thinking cleanly.
+    let input = json!({
+        "models": [
+            {
+                "name": "models/custom-with-object",
+                "thinking": { "min": 1024, "max": 8192 }
+            },
+            {
+                "name": "models/claude-opus-4-6(high)"
+            },
+            {
+                "name": "models/claude-opus-4-6(none)"
+            },
+            {
+                "name": "models/claude-opus-4-6(0)"
+            },
+            {
+                "name": "models/work/gemini-4-neon-xhigh"
+            },
+            {
+                "name": "models/"
+            }
+        ]
+    });
+    assert!(has_effort_suffix("claude-opus-4-6(high)"));
+    assert!(has_effort_suffix("claude-opus-4-6(none)"));
+    assert!(has_effort_suffix("claude-opus-4-6(8192)"));
+    assert!(infer_thinking_support("work/gemini-4-neon-xhigh"));
+
+    let resp = rewrite_model_list_bytes_with_catalog(
+        &serde_json::to_vec(&input).expect("encode"),
+        &PluginConfig::default(),
+        embedded_thinking_catalog(),
+        None,
+    )
+    .expect("should rewrite");
+    let parsed: Value =
+        serde_json::from_slice(resp.body.as_deref().expect("body")).expect("json");
+    let models = parsed["models"].as_array().expect("models");
+
+    // Object-form thinking preserved untouched.
+    assert_eq!(models[0]["thinking"], json!({ "min": 1024, "max": 8192 }));
+    // `(high)` keeps thinking=true without injecting multi-level supportedThinkingLevels.
+    assert_eq!(models[1]["thinking"], true);
+    assert!(models[1].get("supportedThinkingLevels").is_none());
+    // `(none)` and `(0)` get thinking=false and no supportedThinkingLevels.
+    assert_eq!(models[2]["thinking"], false);
+    assert!(models[2].get("supportedThinkingLevels").is_none());
+    assert_eq!(models[3]["thinking"], false);
+    assert!(models[3].get("supportedThinkingLevels").is_none());
+    // Channel-prefixed unknown thinking model infers true.
+    assert_eq!(models[4]["thinking"], true);
+    // Empty bare ID `models/` is not polluted with methods/thinking.
+    assert!(models[5].get("thinking").is_none());
+
+    // 3. Empty/invalid catalog JSON is rejected instead of wiping the snapshot.
+    assert!(ThinkingCatalog::from_json_slices(br#"{"models":[]}"#, None, "bad".to_string()).is_err());
+    assert!(ThinkingCatalog::from_json_slices(br#"{"errors":[{"msg":"fail"}]}"#, None, "bad".to_string()).is_err());
+
+    // 4. Local file load + revert to embedded snapshot when switched to "disabled", and failure backoff.
+    let tmp_dir = std::env::temp_dir().join(format!("agy-plugin-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let custom_file = tmp_dir.join("models.json");
+    std::fs::write(
+        &custom_file,
+        br#"{"claude":[{"id":"custom-local-test","thinking":{"levels":["low","high"]}}]}"#,
+    )
+    .expect("write custom models.json");
+
+    let cache = ThinkingCatalogCache::default();
+    let cfg_file = PluginConfig {
+        thinking_catalog_url: custom_file.to_string_lossy().into_owned(),
+        ..PluginConfig::default()
+    };
+    let (loaded, _) = cache.resolve_for_model_list(&cfg_file, false);
+    assert!(loaded.source().starts_with("file:"));
+    assert_eq!(
+        loaded.lookup("custom-local-test", None),
+        ThinkingLookup::WithLevels(vec!["low".to_string(), "high".to_string()])
+    );
+    // Embedded devin fallback is preserved even when custom file has no devin_models.json.
+    assert_eq!(
+        loaded.lookup("devin/swe-2-1", None),
+        ThinkingLookup::WithLevels(vec![
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "xhigh".to_string(),
+            "max".to_string(),
+        ])
+    );
+
+    // Switching to "disabled" reverts cleanly to embedded snapshot.
+    let cfg_disabled = PluginConfig {
+        thinking_catalog_url: "disabled".to_string(),
+        ..PluginConfig::default()
+    };
+    let (reverted, _) = cache.resolve_for_model_list(&cfg_disabled, false);
+    assert_eq!(reverted.source(), "embedded");
+    assert_eq!(reverted.lookup("custom-local-test", None), ThinkingLookup::Unknown);
+
+    // Failing custom path sets last_error and does not lose backoff state.
+    let cfg_missing = PluginConfig {
+        thinking_catalog_url: tmp_dir.join("does-not-exist.json").to_string_lossy().into_owned(),
+        ..PluginConfig::default()
+    };
+    let _ = cache.resolve_for_model_list(&cfg_missing, false);
+    assert!(cache.status_json()["last_error"].as_str().is_some());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 5. Wire deserialization parity with CPA Go structs.
+    let http_resp: HostHttpResponse = serde_json::from_value(json!({
+        "StatusCode": 200,
+        "Body": BASE64.encode(b"{\"ok\":true}")
+    }))
+    .expect("decode HostHttpResponse");
+    assert_eq!(http_resp.status_code, 200);
+    assert_eq!(http_resp.body, b"{\"ok\":true}");
+
+    let auth_models: HostAuthModelsResponse = serde_json::from_value(json!({
+        "credentials": [
+            { "id": "cred-1", "auth_index": "idx-1", "provider": "codex", "models": ["gpt-6-astra"] }
+        ]
+    }))
+    .expect("decode HostAuthModelsResponse");
+    assert_eq!(auth_models.credentials.len(), 1);
+    assert_eq!(auth_models.credentials[0].provider, "codex");
+
+    // 6. Snake_case `tool_config` is also stripped on dedicated web_search normalization.
+    let snake_ws = json!({
+        "project": "",
+        "model": "gemini-3-flash",
+        "request": {
+            "contents": [{ "role": "user", "parts": [{ "text": "news" }] }],
+            "tools": [{ "google_search": {} }],
+            "tool_config": { "function_calling_config": { "mode": "ANY" } }
+        }
+    });
+    let env_ws = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_NORMALIZE,
+        &serde_json::to_vec(&json!({
+            "FromFormat": "gemini",
+            "ToFormat": "antigravity",
+            "Model": "gemini-3-flash",
+            "Body": BASE64.encode(serde_json::to_vec(&snake_ws).expect("encode")),
+        }))
+        .expect("encode"),
+    ));
+    let ws_decoded = BASE64
+        .decode(env_ws["result"]["Body"].as_str().expect("body"))
+        .expect("decode");
+    let ws_val: Value = serde_json::from_slice(&ws_decoded).expect("json");
+    assert!(ws_val["request"].get("tool_config").is_none());
 }

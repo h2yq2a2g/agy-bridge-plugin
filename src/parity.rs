@@ -154,20 +154,19 @@ pub fn normalize_antigravity_request(
         }
     }
 
-    // Strip any conflicting functionCallingConfig inside toolConfig on dedicated web_search requests.
-    let mut remove_tool_config = false;
-    if let Some(tc) = request_obj
-        .get_mut("toolConfig")
-        .and_then(Value::as_object_mut)
-    {
-        tc.remove("functionCallingConfig");
-        tc.remove("function_calling_config");
-        if tc.is_empty() {
-            remove_tool_config = true;
+    // Strip any conflicting functionCallingConfig inside toolConfig / tool_config on dedicated web_search requests.
+    for tc_key in ["toolConfig", "tool_config"] {
+        let mut remove_tc = false;
+        if let Some(tc) = request_obj.get_mut(tc_key).and_then(Value::as_object_mut) {
+            tc.remove("functionCallingConfig");
+            tc.remove("function_calling_config");
+            if tc.is_empty() {
+                remove_tc = true;
+            }
         }
-    }
-    if remove_tool_config {
-        request_obj.remove("toolConfig");
+        if remove_tc {
+            request_obj.remove(tc_key);
+        }
     }
 
     root_obj.insert(

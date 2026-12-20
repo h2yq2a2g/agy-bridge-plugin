@@ -86,6 +86,8 @@ impl PluginConfig {
         parsed.thinking_catalog_url = parsed.thinking_catalog_url.trim().to_string();
         if parsed.thinking_catalog_refresh_sec == 0 {
             parsed.thinking_catalog_refresh_sec = 10_800;
+        } else if parsed.thinking_catalog_refresh_sec < 60 {
+            parsed.thinking_catalog_refresh_sec = 60;
         }
         Ok(parsed)
     }

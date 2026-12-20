@@ -6,7 +6,7 @@
       "name": "Agy Bridge Companion",
       "description": "Lean native Antigravity outbound proxy guard, Gemini web_search normalizer, /v1beta/models thinking parity, and multi-auth isolation advisor for agy-bridge.",
       "author": "h2yq2a2g",
-      "version": "0.1.9",
+      "version": "0.1.10",
       "repository": "https://github.com/h2yq2a2g/agy-bridge-plugin",
       "homepage": "https://github.com/h2yq2a2g/agy-bridge-plugin",
       "license": "MIT",

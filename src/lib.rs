@@ -44,23 +44,30 @@ const COLD_START_REFRESH_WAIT: Duration = Duration::from_millis(2_000);
 #[derive(Default)]
 struct RefreshCoordinator {
     in_flight: bool,
+    generation: u64,
+    last_included_non_active: bool,
     file_meta: HashMap<String, CachedAuthFileMeta>,
 }
 
 struct RefreshGuard<'a> {
     lock: &'a Mutex<RefreshCoordinator>,
     condvar: &'a Condvar,
+    generation: u64,
+    included_non_active: bool,
     updated_meta: Option<HashMap<String, CachedAuthFileMeta>>,
 }
 
 impl Drop for RefreshGuard<'_> {
     fn drop(&mut self) {
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(meta) = self.updated_meta.take() {
-            guard.file_meta = meta;
+        if guard.generation == self.generation {
+            if let Some(meta) = self.updated_meta.take() {
+                guard.file_meta = meta;
+                guard.last_included_non_active = self.included_non_active;
+            }
+            guard.in_flight = false;
+            self.condvar.notify_all();
         }
-        guard.in_flight = false;
-        self.condvar.notify_all();
     }
 }
 
@@ -141,7 +148,15 @@ impl PluginRuntime {
                 advisor.isolation_cache_generation(),
             )
         });
-        if !force_refresh && !needs_refresh && !is_cold {
+        let missing_full_scan = {
+            let guard = self
+                .isolation_refresh
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            !guard.last_included_non_active
+        };
+        if !force_refresh && !needs_refresh && !is_cold && !missing_full_scan {
             return None;
         }
         self.run_single_flight_isolation_refresh(true, true, start_gen)
@@ -154,34 +169,39 @@ impl PluginRuntime {
         start_gen: u64,
     ) -> Option<Vec<AuthIsolationProfile>> {
         let (lock, condvar) = &self.isolation_refresh;
-        let mut meta_snapshot = {
+        let (mut meta_snapshot, refresh_gen) = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if guard.in_flight {
-                if wait_if_in_flight {
-                    let deadline = Instant::now() + COLD_START_REFRESH_WAIT;
-                    while guard.in_flight {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let (next_guard, wait_res) = condvar
-                            .wait_timeout(guard, remaining)
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard = next_guard;
-                        if wait_res.timed_out() {
-                            break;
-                        }
+                if !wait_if_in_flight {
+                    return None;
+                }
+                let deadline = Instant::now() + COLD_START_REFRESH_WAIT;
+                while guard.in_flight {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    let (next_guard, wait_res) = condvar
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    if wait_res.timed_out() {
+                        return None;
                     }
                 }
-                return None;
+                if !include_non_active || guard.last_included_non_active {
+                    return None;
+                }
             }
             guard.in_flight = true;
-            guard.file_meta.clone()
+            (guard.file_meta.clone(), guard.generation)
         };
 
         let mut refresh_guard = RefreshGuard {
             lock,
             condvar,
+            generation: refresh_gen,
+            included_non_active: include_non_active,
             updated_meta: None,
         };
 
@@ -212,7 +232,9 @@ impl PluginRuntime {
         self.thinking_catalog.reset();
         let (lock, condvar) = &self.isolation_refresh;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
         guard.file_meta.clear();
+        guard.last_included_non_active = false;
         guard.in_flight = false;
         condvar.notify_all();
     }
@@ -451,8 +473,12 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Err(err) => return err,
             };
             let kind = req.kind.trim();
-            // Skip base64 decoding completely on execution responses; only `/v1beta/models` lists are enriched.
+            // Skip base64 decoding completely on execution responses; only Gemini `/v1beta/models` lists are enriched.
             if !kind.is_empty() && !kind.eq_ignore_ascii_case("model_list") {
+                return EMPTY_OK_ENVELOPE.to_vec();
+            }
+            let src_fmt = req.source_format.trim();
+            if !src_fmt.is_empty() && !src_fmt.eq_ignore_ascii_case("gemini") {
                 return EMPTY_OK_ENVELOPE.to_vec();
             }
             let Some(body) = decode_base64_opt(req.body_b64.as_deref()) else {
@@ -544,7 +570,7 @@ fn decode_or_default<T: for<'de> serde::Deserialize<'de> + Default>(
 }
 
 fn looks_like_model_list(body: &[u8]) -> bool {
-    let prefix_len = body.len().min(512);
+    let prefix_len = body.len().min(4096);
     let prefix = &body[..prefix_len];
     let has = |needle: &[u8]| prefix.windows(needle.len()).any(|w| w == needle);
     has(b"\"models\"") || has(b"\"name\":\"models/") || has(b"\"name\": \"models/")

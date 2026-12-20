@@ -7,7 +7,6 @@ use std::hash::{BuildHasher, Hasher};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
@@ -73,7 +72,6 @@ pub struct AuthRuntimeStats {
     pub bindings_superseded: u64,
     pub bindings_unbound: u64,
     pub total_requests: u64,
-    pub failed_requests: u64,
     pub last_failure_status: Option<i32>,
     pub recent_failures: VecDeque<Instant>,
 }
@@ -112,7 +110,7 @@ impl AuthRuntimeStats {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct AuthIsolationProfile {
     pub id: String,
     pub auth_index: String,
@@ -266,7 +264,12 @@ impl AdvisorState {
         }
         let auth_id = extract_selected_auth_id(req.metadata.as_ref())?;
         let profile = self.isolation_cache.profiles_by_id.get(&auth_id)?;
-        if !is_antigravity_provider(&profile.provider) || profile.isolation_status == "read_error" {
+        if !is_antigravity_provider(&profile.provider)
+            || matches!(
+                profile.isolation_status.as_str(),
+                "read_error" | "uninspected"
+            )
+        {
             return None;
         }
 
@@ -406,7 +409,6 @@ impl AdvisorState {
         stats.total_requests = stats.total_requests.saturating_add(1);
         stats.touch(now);
         if record.failed {
-            stats.failed_requests = stats.failed_requests.saturating_add(1);
             let status = record.failure.as_ref().map(|f| f.status_code).unwrap_or(0);
             // Penalize network errors (0), revoked auth (401), forbidden/ToS (403),
             // broken proxy auth (407), rate-limit/quota (429), and upstream 5xx.
@@ -477,9 +479,10 @@ impl AdvisorState {
             }
             return;
         }
-        if self.selection_to_auth.len() >= MAX_CORRELATION_ENTRIES
-            && !self.selection_to_auth.contains_key(sel)
-        {
+        if self.selection_to_auth.contains_key(sel) {
+            return;
+        }
+        if self.selection_to_auth.len() >= MAX_CORRELATION_ENTRIES {
             evict_oldest_entries(
                 &mut self.selection_to_auth,
                 MAX_CORRELATION_ENTRIES,
@@ -724,7 +727,10 @@ impl AdvisorState {
         let tier = if cfg.prefer_isolated_proxy_auths {
             match self.isolation_cache.profiles_by_id.get(auth_id) {
                 Some(profile) => {
-                    if profile.isolation_status == "read_error" {
+                    if matches!(
+                        profile.isolation_status.as_str(),
+                        "read_error" | "uninspected"
+                    ) {
                         TIER_UNKNOWN_UNCACHED
                     } else if profile.has_proxy && profile.proxy_shared_count == 0 {
                         TIER_ISOLATED_PROXY
@@ -952,7 +958,9 @@ fn extract_selection_id(req: &SchedulerPickRequest) -> Option<String> {
 }
 
 fn has_valid_file_fingerprint(entry: &HostAuthFileEntry) -> bool {
-    !entry.modtime.is_empty() || entry.size > 0
+    let modtime = entry.modtime.trim();
+    let has_real_modtime = !modtime.is_empty() && !modtime.starts_with("0001-01-01");
+    has_real_modtime || entry.size > 0
 }
 
 /// Fetches credentials from CPA host using an incremental `(auth_index, path, size, modtime)` cache
@@ -1014,6 +1022,7 @@ where
         proxy_invalid: bool,
         has_legacy_user_agent: bool,
         read_error: bool,
+        uninspected: bool,
     }
 
     let mut raw_list = Vec::with_capacity(entries.len());
@@ -1030,11 +1039,16 @@ where
             && !entry.runtime_only
             && (include_non_active || (!entry.disabled && is_antigravity_provider(&provider)));
 
-        let (proxy_url, has_legacy_user_agent, read_error) = if !should_inspect {
+        let (proxy_url, has_legacy_user_agent, read_error, uninspected) = if !should_inspect {
             if let Some(cached) = meta_cache.get(&entry.auth_index) {
-                (cached.proxy_url.clone(), cached.has_legacy_user_agent, false)
+                (
+                    cached.proxy_url.clone(),
+                    cached.has_legacy_user_agent,
+                    false,
+                    false,
+                )
             } else {
-                (String::new(), false, false)
+                (String::new(), false, false, true)
             }
         } else {
             let cache_hit = has_valid_file_fingerprint(entry)
@@ -1044,7 +1058,12 @@ where
                         && cached.modtime == entry.modtime
                 });
             if cache_hit && let Some(cached) = meta_cache.get(&entry.auth_index) {
-                (cached.proxy_url.clone(), cached.has_legacy_user_agent, false)
+                (
+                    cached.proxy_url.clone(),
+                    cached.has_legacy_user_agent,
+                    false,
+                    false,
+                )
             } else {
                 match fetch_json(&entry.auth_index) {
                     Ok(doc) => {
@@ -1068,14 +1087,19 @@ where
                                 has_legacy_user_agent: has_legacy_ua,
                             },
                         );
-                        (proxy, has_legacy_ua, false)
+                        (proxy, has_legacy_ua, false, false)
                     }
                     Err(_) => {
                         *read_errors = read_errors.saturating_add(1);
                         if let Some(prev) = meta_cache.get(&entry.auth_index) {
-                            (prev.proxy_url.clone(), prev.has_legacy_user_agent, false)
+                            (
+                                prev.proxy_url.clone(),
+                                prev.has_legacy_user_agent,
+                                false,
+                                false,
+                            )
                         } else {
-                            (String::new(), false, true)
+                            (String::new(), false, true, false)
                         }
                     }
                 }
@@ -1108,6 +1132,7 @@ where
             proxy_invalid,
             has_legacy_user_agent,
             read_error,
+            uninspected,
         });
     }
 
@@ -1139,6 +1164,8 @@ where
 
         let isolation_status = if raw.read_error {
             "read_error"
+        } else if raw.uninspected {
+            "uninspected"
         } else if raw.proxy_invalid {
             "invalid_proxy"
         } else if !has_proxy {
@@ -1255,10 +1282,6 @@ fn canonicalize_proxy_host(raw_host: &str) -> Option<String> {
         return Some(v4.to_string());
     }
 
-    if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
-        return Some(v4.to_string());
-    }
-
     Some(trimmed.to_ascii_lowercase())
 }
 
@@ -1287,9 +1310,6 @@ fn parse_strict_proxy_url(raw: &str) -> Option<(Url, String, u16)> {
     let raw_host = parsed.host_str()?;
     let canonical_host = canonicalize_proxy_host(raw_host)?;
 
-    if parsed.fragment().is_some() || parsed.query().is_some() {
-        return None;
-    }
     if !parsed.path().is_empty() && parsed.path() != "/" {
         return None;
     }

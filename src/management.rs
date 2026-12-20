@@ -30,7 +30,10 @@ pub fn handle_management(req: &ManagementRequest, rt: &PluginRuntime) -> Managem
     let method = req.method.trim().to_ascii_uppercase();
     let path = req.path.trim().trim_end_matches('/');
 
-    if path.ends_with(ROUTE_STATUS) {
+    if path == ROUTE_STATUS
+        || path == format!("/v0/management{ROUTE_STATUS}")
+        || path == format!("/v8/management{ROUTE_STATUS}")
+    {
         if method != "GET" {
             return json_response(405, &json!({"error": "method not allowed"}), true);
         }
@@ -66,7 +69,6 @@ fn query_flag_truthy(query: Option<&QueryMap>, key: &str) -> bool {
     false
 }
 
-#[derive(Default)]
 struct AuthStatSnapshot {
     in_flight: usize,
     bindings_applied: u64,

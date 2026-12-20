@@ -32,16 +32,17 @@ const EMBEDDED_MODELS_SNAPSHOT: &str = include_str!("models_snapshot.json");
 
 const DEFAULT_MODELS_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/models.json",
-    "https://models.router-for-me/models.json",
+    "https://models.router-for.me/models.json",
 ];
 const DEFAULT_DEVIN_MODELS_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/devin_models.json",
-    "https://models.router-for-me/devin_models.json",
+    "https://models.router-for.me/devin_models.json",
 ];
 
 const CATALOG_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 const CATALOG_COLD_WAIT: Duration = Duration::from_millis(2_500);
 const AUTH_MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
+const AUTH_MODELS_ERROR_BACKOFF: Duration = Duration::from_secs(15);
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 
 /// Discrete thinking levels recognized by both Antigravity Desktop and CLIProxyAPI, ordered
@@ -88,10 +89,6 @@ pub struct ThinkingSpec {
     pub min: i64,
     #[serde(default)]
     pub max: i64,
-    #[serde(default)]
-    pub zero_allowed: bool,
-    #[serde(default)]
-    pub dynamic_allowed: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -127,10 +124,11 @@ pub struct ThinkingCatalog {
 impl ThinkingCatalog {
     /// Loads the compiled-in offline snapshot built from CLIProxyAPI's `models.json` + `devin_models.json`.
     pub fn from_embedded_snapshot() -> Self {
-        Self::from_json_slices(
+        Self::from_json_slices_inner(
             EMBEDDED_MODELS_SNAPSHOT.as_bytes(),
             None,
             "embedded".to_string(),
+            false,
         )
         .unwrap_or_else(|_| Self {
             source: "empty".to_string(),
@@ -141,18 +139,41 @@ impl ThinkingCatalog {
     }
 
     /// Parses one primary `models.json` payload and an optional `devin_models.json` payload.
+    ///
+    /// Rejects empty/malformed catalogs containing zero valid models.
     pub fn from_json_slices(
         primary: &[u8],
         devin: Option<&[u8]>,
         source: String,
     ) -> Result<Self, String> {
+        Self::from_json_slices_inner(primary, devin, source, false)
+    }
+
+    fn from_json_slices_with_embedded_devin_fallback(
+        primary: &[u8],
+        devin: Option<&[u8]>,
+        source: String,
+    ) -> Result<Self, String> {
+        Self::from_json_slices_inner(primary, devin, source, true)
+    }
+
+    fn from_json_slices_inner(
+        primary: &[u8],
+        devin: Option<&[u8]>,
+        source: String,
+        fallback_embedded_devin: bool,
+    ) -> Result<Self, String> {
         let mut by_section: HashMap<String, HashMap<String, Option<Vec<String>>>> = HashMap::new();
-        Self::ingest_json(primary, &mut by_section)?;
+        Self::ingest_json(primary, None, &mut by_section)?;
         if let Some(devin_bytes) = devin {
-            let _ = Self::ingest_json(devin_bytes, &mut by_section);
+            let _ = Self::ingest_json(devin_bytes, Some("devin"), &mut by_section);
         }
-        if by_section.is_empty() {
-            return Err("models catalog contained no recognizable sections".to_string());
+        if fallback_embedded_devin
+            && !by_section.contains_key("devin")
+            && let Some(embedded_devin) = embedded_thinking_catalog().by_section.get("devin")
+            && !embedded_devin.is_empty()
+        {
+            by_section.insert("devin".to_string(), embedded_devin.clone());
         }
 
         let mut by_model_id: HashMap<String, Option<Vec<String>>> = HashMap::new();
@@ -185,6 +206,10 @@ impl ThinkingCatalog {
             }
         }
 
+        if by_model_id.is_empty() {
+            return Err("models catalog contained no valid model definitions".to_string());
+        }
+
         let models_with_levels = by_model_id
             .values()
             .filter(|v| v.as_ref().is_some_and(|lvls| !lvls.is_empty()))
@@ -200,39 +225,73 @@ impl ThinkingCatalog {
 
     fn ingest_json(
         raw: &[u8],
+        default_section: Option<&str>,
         out: &mut HashMap<String, HashMap<String, Option<Vec<String>>>>,
     ) -> Result<(), String> {
-        let root: Map<String, Value> =
+        let parsed: Value =
             serde_json::from_slice(raw).map_err(|e| format!("parse models.json: {e}"))?;
+
+        if let Some(arr) = parsed.as_array() {
+            if let Some(section) = default_section {
+                Self::ingest_array(section, arr, out);
+                return Ok(());
+            }
+            return Err("models catalog root must be a JSON object".to_string());
+        }
+
+        let Some(root) = parsed.as_object() else {
+            return Err("models catalog root must be a JSON object".to_string());
+        };
         for (section_raw, val) in root {
             let Some(arr) = val.as_array() else {
                 continue;
             };
-            let section = section_raw.trim().to_ascii_lowercase();
+            let normalized = section_raw.trim().to_ascii_lowercase();
+            let section = if let Some(def) = default_section
+                && normalized == "models"
+            {
+                def
+            } else {
+                normalized.as_str()
+            };
             if section.is_empty() {
                 continue;
             }
-            let section_map = out.entry(section).or_default();
-            for item in arr {
-                let Ok(rec) = serde_json::from_value::<CatalogModelRecord>(item.clone()) else {
-                    continue;
-                };
-                let id = rec.id.trim().to_ascii_lowercase();
-                if id.is_empty() {
-                    continue;
+            Self::ingest_array(section, arr, out);
+        }
+        Ok(())
+    }
+
+    fn ingest_array(
+        section: &str,
+        arr: &[Value],
+        out: &mut HashMap<String, HashMap<String, Option<Vec<String>>>>,
+    ) {
+        let mut parsed_entries: Vec<(String, Option<Vec<String>>)> = Vec::new();
+        for item in arr {
+            let Ok(rec) = serde_json::from_value::<CatalogModelRecord>(item.clone()) else {
+                continue;
+            };
+            let id = rec.id.trim().to_ascii_lowercase();
+            if id.is_empty() {
+                continue;
+            }
+            let resolved = rec.thinking.as_ref().and_then(|spec| {
+                let levels = resolve_thinking_levels(spec);
+                if levels.is_empty() {
+                    None
+                } else {
+                    Some(levels)
                 }
-                let resolved = rec.thinking.as_ref().and_then(|spec| {
-                    let levels = resolve_thinking_levels(spec);
-                    if levels.is_empty() {
-                        None
-                    } else {
-                        Some(levels)
-                    }
-                });
+            });
+            parsed_entries.push((id, resolved));
+        }
+        if !parsed_entries.is_empty() {
+            let section_map = out.entry(section.to_string()).or_default();
+            for (id, resolved) in parsed_entries {
                 section_map.insert(id, resolved);
             }
         }
-        Ok(())
     }
 
     pub fn source(&self) -> &str {
@@ -350,16 +409,17 @@ fn record_to_lookup(record: &Option<Vec<String>>) -> ThinkingLookup {
 
 fn provider_to_sections(provider: &str) -> &'static [&'static str] {
     match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" | "codex-pro" | "codex-plus" | "codex-team" | "codex-free" => {
-            &["codex-pro", "codex-plus", "codex-team", "codex-free"]
-        }
+        "codex-free" => &["codex-free", "codex-plus", "codex-team", "codex-pro"],
+        "codex-plus" => &["codex-plus", "codex-team", "codex-pro", "codex-free"],
+        "codex-team" => &["codex-team", "codex-pro", "codex-plus", "codex-free"],
+        "codex" | "codex-pro" => &["codex-pro", "codex-plus", "codex-team", "codex-free"],
         "claude" | "anthropic" => &["claude"],
-        "gemini" => &["gemini"],
+        "gemini" | "gemini-interactions" => &["gemini"],
         "gemini-cli" => &["gemini-cli"],
         "vertex" | "vertex-compat" => &["vertex"],
         "aistudio" | "ai-studio" => &["aistudio"],
         "copilot" | "github-copilot" => &["copilot"],
-        "xai" | "grok" => &["xai"],
+        "xai" | "x-ai" | "grok" => &["xai"],
         "kimi" | "kimi-ai" | "kimi.ai" | "kimi.com" | "moonshot" => &["kimi"],
         "antigravity" => &["antigravity"],
         "meta" | "muse" => &["meta"],
@@ -378,23 +438,55 @@ fn intersect_levels(a: &[String], b: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn normalize_lookup_id(model_id: &str) -> String {
-    let bare = strip_models_prefix(model_id).trim();
-    let without_paren = if let Some(open) = bare.rfind('(')
+fn split_paren_suffix(raw: &str) -> (&str, Option<&str>) {
+    let bare = strip_models_prefix(raw).trim();
+    if let Some(open) = bare.rfind('(')
         && bare.ends_with(')')
         && open > 0
     {
-        bare[..open].trim()
-    } else {
-        bare
-    };
-    without_paren.to_ascii_lowercase()
+        let inner = bare[open + 1..bare.len() - 1].trim();
+        if !inner.is_empty() {
+            return (bare[..open].trim(), Some(inner));
+        }
+    }
+    (bare, None)
 }
 
-/// Returns `true` when `model_id` already ends in a discrete effort suffix
-/// (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`), meaning it represents one
-/// fixed thinking variant rather than a multi-level base model.
+fn is_paren_thinking_directive(raw_suffix: &str) -> bool {
+    let lower = raw_suffix.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "none" | "auto" | "-1" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        return true;
+    }
+    lower.parse::<u64>().is_ok()
+}
+
+fn has_disabled_thinking_paren_suffix(model_id: &str) -> bool {
+    let (_, Some(suffix)) = split_paren_suffix(model_id) else {
+        return false;
+    };
+    let lower = suffix.trim().to_ascii_lowercase();
+    lower == "none" || lower.parse::<u64>().is_ok_and(|n| n == 0)
+}
+
+fn normalize_lookup_id(model_id: &str) -> String {
+    let (base, suffix) = split_paren_suffix(model_id);
+    if suffix.is_some_and(is_paren_thinking_directive) {
+        base.to_ascii_lowercase()
+    } else {
+        strip_models_prefix(model_id).trim().to_ascii_lowercase()
+    }
+}
+
+/// Returns `true` when `model_id` already pins a specific thinking level or budget via either
+/// a dash suffix (`-minimal`..`-max`) or a parenthesized CPA thinking suffix (`(high)`, `(none)`, `(8192)`).
 pub fn has_effort_suffix(model_id: &str) -> bool {
+    let (_, paren) = split_paren_suffix(model_id);
+    if paren.is_some_and(is_paren_thinking_directive) {
+        return true;
+    }
     let lower = normalize_lookup_id(model_id);
     let Some((prefix, tail)) = lower.rsplit_once('-') else {
         return false;
@@ -427,8 +519,7 @@ pub fn resolve_thinking_levels(spec: &ThinkingSpec) -> Vec<String> {
 
     // Clamp each standard level's canonical budget into [min, max] and deduplicate collisions
     // by keeping the level whose canonical budget is closest to the clamped value.
-    let mut by_clamped: HashMap<i64, (&'static str, i64)> = HashMap::new();
-    let mut clamped_order: Vec<i64> = Vec::with_capacity(BUDGET_CANDIDATE_LEVELS.len());
+    let mut by_clamped: HashMap<i64, (&'static str, u64)> = HashMap::new();
 
     for &(level, raw_budget) in BUDGET_CANDIDATE_LEVELS {
         let mut clamped = raw_budget;
@@ -438,22 +529,17 @@ pub fn resolve_thinking_levels(spec: &ThinkingSpec) -> Vec<String> {
         if spec.max > 0 && clamped > spec.max {
             clamped = spec.max;
         }
-        let dist = (raw_budget - clamped).abs();
+        let dist = raw_budget.abs_diff(clamped);
         if let Some(prev) = by_clamped.get_mut(&clamped) {
             if dist < prev.1 {
                 *prev = (level, dist);
             }
         } else {
             by_clamped.insert(clamped, (level, dist));
-            clamped_order.push(clamped);
         }
     }
 
-    let chosen: HashSet<&str> = clamped_order
-        .into_iter()
-        .filter_map(|c| by_clamped.get(&c).map(|(lvl, _)| *lvl))
-        .collect();
-
+    let chosen: HashSet<&str> = by_clamped.values().map(|(lvl, _)| *lvl).collect();
     CANONICAL_THINKING_LEVELS
         .iter()
         .filter(|&&lvl| chosen.contains(lvl))
@@ -484,6 +570,7 @@ pub fn embedded_thinking_catalog() -> &'static ThinkingCatalog {
 #[derive(Default)]
 struct CatalogRefreshState {
     in_flight: bool,
+    generation: u64,
     last_ok: Option<Instant>,
     last_attempt: Option<Instant>,
     last_error: Option<String>,
@@ -493,6 +580,7 @@ struct CatalogRefreshState {
 struct CatalogRefreshGuard<'a> {
     lock: &'a Mutex<CatalogRefreshState>,
     condvar: &'a Condvar,
+    generation: u64,
     succeeded: bool,
     error: Option<String>,
     config_source: String,
@@ -501,23 +589,26 @@ struct CatalogRefreshGuard<'a> {
 impl Drop for CatalogRefreshGuard<'_> {
     fn drop(&mut self) {
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        guard.last_attempt = Some(now);
-        if self.succeeded {
-            guard.last_ok = Some(now);
-            guard.last_error = None;
+        if guard.generation == self.generation {
+            let now = Instant::now();
+            guard.last_attempt = Some(now);
             guard.config_source = self.config_source.clone();
-        } else if let Some(err) = self.error.take() {
-            guard.last_error = Some(err);
+            if self.succeeded {
+                guard.last_ok = Some(now);
+                guard.last_error = None;
+            } else if let Some(err) = self.error.take() {
+                guard.last_error = Some(err);
+            }
+            guard.in_flight = false;
+            self.condvar.notify_all();
         }
-        guard.in_flight = false;
-        self.condvar.notify_all();
     }
 }
 
 #[derive(Default)]
 struct AuthModelsCache {
     fetched_at: Option<Instant>,
+    last_failed: bool,
     providers_by_model: Arc<HashMap<String, Vec<String>>>,
 }
 
@@ -531,7 +622,7 @@ pub struct ThinkingCatalogCache {
 impl Default for ThinkingCatalogCache {
     fn default() -> Self {
         Self {
-            catalog: RwLock::new(Arc::new(ThinkingCatalog::from_embedded_snapshot())),
+            catalog: RwLock::new(Arc::new(embedded_thinking_catalog().clone())),
             refresh: (Mutex::new(CatalogRefreshState::default()), Condvar::new()),
             auth_models: Mutex::new(AuthModelsCache::default()),
         }
@@ -546,26 +637,47 @@ impl ThinkingCatalogCache {
         }
     }
 
+    fn write_catalog(&self, next: Arc<ThinkingCatalog>) {
+        match self.catalog.write() {
+            Ok(mut guard) => *guard = next,
+            Err(poisoned) => *poisoned.into_inner() = next,
+        }
+    }
+
     pub fn invalidate(&self) {
         {
             let mut guard = self.refresh.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.in_flight = false;
             guard.last_ok = None;
             guard.last_attempt = None;
+            guard.last_error = None;
+            self.refresh.1.notify_all();
         }
         {
             let mut guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
             guard.fetched_at = None;
+            guard.last_failed = false;
         }
     }
 
     pub fn reset(&self) {
-        self.invalidate();
-        if let Ok(mut guard) = self.catalog.write() {
-            *guard = Arc::new(ThinkingCatalog::from_embedded_snapshot());
+        {
+            let mut guard = self.refresh.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.in_flight = false;
+            guard.last_ok = None;
+            guard.last_attempt = None;
+            guard.last_error = None;
+            guard.config_source.clear();
+            self.refresh.1.notify_all();
         }
-        if let Ok(mut guard) = self.auth_models.lock() {
+        self.write_catalog(Arc::new(embedded_thinking_catalog().clone()));
+        {
+            let mut guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
             guard.providers_by_model = Arc::new(HashMap::new());
             guard.fetched_at = None;
+            guard.last_failed = false;
         }
     }
 
@@ -608,6 +720,14 @@ impl ThinkingCatalogCache {
     fn maybe_refresh_catalog(&self, cfg: &PluginConfig, force_refresh: bool) {
         let source_cfg = cfg.thinking_catalog_url.trim();
         if source_cfg.eq_ignore_ascii_case("disabled") {
+            let needs_revert = self.snapshot().source() != "embedded";
+            if needs_revert {
+                self.write_catalog(Arc::new(embedded_thinking_catalog().clone()));
+            }
+            let mut guard = self.refresh.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.config_source = source_cfg.to_string();
+            guard.last_ok = None;
+            guard.last_error = None;
             return;
         }
         let is_local_file = is_local_catalog_path(source_cfg);
@@ -617,7 +737,7 @@ impl ThinkingCatalogCache {
 
         let ttl = Duration::from_secs(cfg.thinking_catalog_refresh_sec.max(60));
         let (lock, condvar) = &self.refresh;
-        {
+        let start_gen = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let source_changed = guard.config_source != source_cfg;
             let fresh = !force_refresh
@@ -654,11 +774,13 @@ impl ThinkingCatalogCache {
                 return;
             }
             guard.in_flight = true;
-        }
+            guard.generation
+        };
 
         let mut refresh_guard = CatalogRefreshGuard {
             lock,
             condvar,
+            generation: start_gen,
             succeeded: false,
             error: None,
             config_source: source_cfg.to_string(),
@@ -672,21 +794,26 @@ impl ThinkingCatalogCache {
 
         match fetched {
             Ok(next_catalog) => {
-                let count = next_catalog.models_with_levels();
-                let source = next_catalog.source().to_string();
-                match self.catalog.write() {
-                    Ok(mut w) => *w = Arc::new(next_catalog),
-                    Err(poisoned) => *poisoned.into_inner() = Arc::new(next_catalog),
+                // Only publish if no reconfigure/reset invalidated this refresh generation.
+                let still_current = lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .generation
+                    == start_gen;
+                if still_current {
+                    let count = next_catalog.models_with_levels();
+                    let source = next_catalog.source().to_string();
+                    self.write_catalog(Arc::new(next_catalog));
+                    refresh_guard.succeeded = true;
+                    host_log(
+                        "info",
+                        "refreshed thinking levels catalog from CLIProxyAPI models.json",
+                        Some(json!({
+                            "source": source,
+                            "models_with_levels": count,
+                        })),
+                    );
                 }
-                refresh_guard.succeeded = true;
-                host_log(
-                    "info",
-                    "refreshed thinking levels catalog from CLIProxyAPI models.json",
-                    Some(json!({
-                        "source": source,
-                        "models_with_levels": count,
-                    })),
-                );
             }
             Err(err) => {
                 refresh_guard.error = Some(err.clone());
@@ -705,11 +832,12 @@ impl ThinkingCatalogCache {
         }
         {
             let guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
-            if !force_refresh
-                && guard
-                    .fetched_at
-                    .is_some_and(|t| t.elapsed() < AUTH_MODELS_CACHE_TTL)
-            {
+            let ttl = if guard.last_failed {
+                AUTH_MODELS_ERROR_BACKOFF
+            } else {
+                AUTH_MODELS_CACHE_TTL
+            };
+            if !force_refresh && guard.fetched_at.is_some_and(|t| t.elapsed() < ttl) {
                 return Arc::clone(&guard.providers_by_model);
             }
         }
@@ -722,6 +850,7 @@ impl ThinkingCatalogCache {
             Err(_) => {
                 let mut guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
                 guard.fetched_at = Some(Instant::now());
+                guard.last_failed = true;
                 return Arc::clone(&guard.providers_by_model);
             }
         };
@@ -730,6 +859,7 @@ impl ThinkingCatalogCache {
         let mut guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
         guard.providers_by_model = Arc::clone(&shared);
         guard.fetched_at = Some(Instant::now());
+        guard.last_failed = false;
         shared
     }
 }
@@ -756,9 +886,8 @@ fn build_providers_by_model(resp: &HostAuthModelsResponse) -> HashMap<String, Ve
 }
 
 fn is_local_catalog_path(source: &str) -> bool {
-    !source.is_empty()
-        && !source.starts_with("http://")
-        && !source.starts_with("https://")
+    let lower = source.to_ascii_lowercase();
+    !lower.is_empty() && !lower.starts_with("http://") && !lower.starts_with("https://")
 }
 
 fn load_catalog_from_file(path: &Path) -> Result<ThinkingCatalog, String> {
@@ -771,7 +900,7 @@ fn load_catalog_from_file(path: &Path) -> Result<ThinkingCatalog, String> {
         .map(|dir| dir.join("devin_models.json"))
         .and_then(|p| fs::read(p).ok())
         .filter(|b| b.len() <= MAX_CATALOG_BYTES);
-    ThinkingCatalog::from_json_slices(
+    ThinkingCatalog::from_json_slices_with_embedded_devin_fallback(
         &primary,
         devin.as_deref(),
         format!("file:{}", path.display()),
@@ -829,7 +958,11 @@ fn fetch_catalog_via_host_http(custom_url: &str) -> Result<ThinkingCatalog, Stri
         None
     };
 
-    ThinkingCatalog::from_json_slices(&primary_bytes, devin_bytes.as_deref(), source_url)
+    ThinkingCatalog::from_json_slices_with_embedded_devin_fallback(
+        &primary_bytes,
+        devin_bytes.as_deref(),
+        source_url,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -854,7 +987,15 @@ fn is_o_series_reasoning_model(lower: &str) -> bool {
 /// Infers Google Gemini `thinking` capability boolean from a model ID when the model is absent
 /// from CLIProxyAPI's `models.json` catalog.
 pub fn infer_thinking_support(model_id: &str) -> bool {
-    let lower = strip_models_prefix(model_id).to_ascii_lowercase();
+    if has_disabled_thinking_paren_suffix(model_id) {
+        return false;
+    }
+    let norm = normalize_lookup_id(model_id);
+    let lower = norm
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(norm.as_str());
     if lower.contains("embed")
         || lower.contains("imagen")
         || lower.contains("veo")
@@ -891,19 +1032,37 @@ pub fn infer_thinking_support(model_id: &str) -> bool {
         || lower.starts_with("gpt-6")
         || lower.starts_with("grok-4")
         || lower.starts_with("kimi-k")
-        || is_o_series_reasoning_model(&lower)
+        || is_o_series_reasoning_model(lower)
         || lower.starts_with("qwq")
         || lower.contains("-r1")
 }
 
-/// Enriches a single Gemini `/v1beta/models` model entry in-place using the embedded snapshot.
-pub fn enrich_gemini_model_entry(obj: &mut Map<String, Value>, inject_thinking: bool) -> bool {
-    enrich_gemini_model_entry_with_catalog(
-        obj,
-        inject_thinking,
-        embedded_thinking_catalog(),
-        None,
-    )
+/// Set `thinking` boolean only when absent (or when upgrading an explicit boolean `false` -> `true`
+/// for a catalog-verified thinking model), preserving any structured object `"thinking": { ... }`.
+fn set_thinking_bool_preserving_object(obj: &mut Map<String, Value>, value: bool, upgrade_false: bool) -> bool {
+    match obj.get("thinking") {
+        Some(Value::Object(_)) => false,
+        Some(Value::Bool(cur)) => {
+            if upgrade_false && value && !*cur {
+                obj.insert("thinking".to_string(), Value::Bool(true));
+                true
+            } else {
+                false
+            }
+        }
+        _ => {
+            obj.insert("thinking".to_string(), Value::Bool(value));
+            true
+        }
+    }
+}
+
+fn supported_levels_missing_or_empty(obj: &Map<String, Value>) -> bool {
+    match obj.get("supportedThinkingLevels") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(arr)) => arr.is_empty(),
+        _ => false,
+    }
 }
 
 /// Enriches a single Gemini `/v1beta/models` model entry in-place using `catalog` and optional
@@ -921,11 +1080,11 @@ pub fn enrich_gemini_model_entry_with_catalog(
         .unwrap_or("")
         .trim()
         .to_string();
-    if raw_name.is_empty() {
+    let bare_id = strip_models_prefix(&raw_name);
+    if bare_id.is_empty() {
         return false;
     }
 
-    let bare_id = strip_models_prefix(&raw_name);
     let canonical_name = format!("models/{bare_id}");
     let mut changed = false;
 
@@ -968,6 +1127,13 @@ pub fn enrich_gemini_model_entry_with_catalog(
     }
 
     if inject_thinking {
+        if has_disabled_thinking_paren_suffix(bare_id) {
+            if set_thinking_bool_preserving_object(obj, false, false) {
+                changed = true;
+            }
+            return changed;
+        }
+
         let lookup_key = normalize_lookup_id(bare_id);
         let active_providers = providers_by_model
             .and_then(|map| map.get(&lookup_key))
@@ -976,38 +1142,35 @@ pub fn enrich_gemini_model_entry_with_catalog(
 
         match lookup {
             ThinkingLookup::WithLevels(levels) => {
-                if obj.get("thinking").and_then(Value::as_bool) != Some(true) {
-                    obj.insert("thinking".to_string(), Value::Bool(true));
+                if set_thinking_bool_preserving_object(obj, true, true) {
                     changed = true;
                 }
-                if !has_effort_suffix(bare_id)
-                    && levels.len() >= 2
-                    && obj.get("supportedThinkingLevels").is_none()
-                {
+                if !has_effort_suffix(bare_id) && levels.len() >= 2 {
+                    if supported_levels_missing_or_empty(obj) {
+                        obj.insert("supportedThinkingLevels".to_string(), json!(levels));
+                        changed = true;
+                    }
                     if let Some(def) = select_default_thinking_level(&levels)
-                        && obj.get("defaultThinkingLevel").is_none()
+                        && obj
+                            .get("defaultThinkingLevel")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.trim().is_empty())
                     {
                         obj.insert(
                             "defaultThinkingLevel".to_string(),
                             Value::String(def.to_string()),
                         );
+                        changed = true;
                     }
-                    obj.insert("supportedThinkingLevels".to_string(), json!(levels));
-                    changed = true;
                 }
             }
             ThinkingLookup::NoThinking => {
-                if obj.get("thinking").and_then(Value::as_bool).is_none() {
-                    obj.insert("thinking".to_string(), Value::Bool(false));
+                if set_thinking_bool_preserving_object(obj, false, false) {
                     changed = true;
                 }
             }
             ThinkingLookup::Unknown => {
-                if obj.get("thinking").and_then(Value::as_bool).is_none() {
-                    obj.insert(
-                        "thinking".to_string(),
-                        Value::Bool(infer_thinking_support(bare_id)),
-                    );
+                if set_thinking_bool_preserving_object(obj, infer_thinking_support(bare_id), false) {
                     changed = true;
                 }
             }
@@ -1019,6 +1182,7 @@ pub fn enrich_gemini_model_entry_with_catalog(
 
 /// Rewrites a `/v1beta/models` (or single `/v1beta/models/{id}`) JSON payload in place using
 /// the embedded thinking catalog snapshot. Returns `None` when nothing changed.
+#[cfg(test)]
 pub fn rewrite_model_list_bytes(
     body: &[u8],
     cfg: &PluginConfig,

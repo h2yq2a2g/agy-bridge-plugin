@@ -473,12 +473,6 @@ pub struct PayloadResponse {
 pub struct RequestInterceptResponse {
     #[serde(rename = "Headers", skip_serializing_if = "Option::is_none")]
     pub headers: Option<HeaderMap>,
-    #[serde(
-        rename = "Body",
-        with = "base64_opt_bytes",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub body: Option<Vec<u8>>,
     #[serde(rename = "ClearHeaders", skip_serializing_if = "Vec::is_empty")]
     pub clear_headers: Vec<String>,
     #[serde(rename = "Terminate", skip_serializing_if = "is_false")]
@@ -517,6 +511,8 @@ pub struct RequestCompletion {
 pub struct ResponseInterceptRequest {
     #[serde(rename = "Kind", default)]
     pub kind: String,
+    #[serde(rename = "SourceFormat", default)]
+    pub source_format: String,
     #[serde(rename = "Body", default)]
     pub body_b64: Option<String>,
 }
@@ -702,10 +698,6 @@ pub struct HostAuthModelsResponse {
 
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct HostAuthModelsEntry {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub auth_index: String,
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
