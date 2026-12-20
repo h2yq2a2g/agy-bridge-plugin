@@ -45,8 +45,16 @@ plugins:
     agy-bridge-plugin:
       enabled: true
 
-      # Inject Google Gemini `thinking` capability boolean and missing generation methods into /v1beta/models.
+      # Inject Google Gemini `thinking`, `supportedThinkingLevels`, `defaultThinkingLevel`,
+      # and missing generation methods into /v1beta/models using CPA's models.json catalog.
       inject_thinking_metadata: true
+
+      # Optional custom URL or local path for CPA models.json (empty = official GitHub + mirror
+      # with embedded snapshot fallback; "disabled" = embedded snapshot only).
+      thinking_catalog_url: ""
+
+      # Cache refresh interval (seconds) for live models.json thinking metadata (default 10800 = 3h).
+      thinking_catalog_refresh_sec: 10800
 
       # Promote dedicated Gemini /v1beta/models Google Search requests to native Antigravity requestType=web_search.
       normalize_gemini_web_search: true

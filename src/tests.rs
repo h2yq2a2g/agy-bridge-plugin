@@ -1103,3 +1103,172 @@ fn request_normalize_promotes_google_search_skips_mixed_chat_and_non_gemini_lazi
     assert_eq!(env_claude["ok"], true);
     assert!(env_claude["result"].get("Body").is_none());
 }
+
+#[test]
+fn catalog_enrichment_injects_exact_thinking_levels_and_converts_budget_models() {
+    use std::collections::HashMap;
+    use crate::catalog::{
+        ThinkingCatalog, ThinkingLookup, ThinkingSpec, embedded_thinking_catalog,
+        resolve_thinking_levels, rewrite_model_list_bytes_with_catalog,
+    };
+
+    // 1. Budget-to-level conversion matches CLIProxyAPI clamping rules.
+    assert_eq!(
+        resolve_thinking_levels(&ThinkingSpec {
+            min: 128,
+            max: 32_768,
+            ..Default::default()
+        }),
+        vec!["minimal", "low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(
+        resolve_thinking_levels(&ThinkingSpec {
+            min: 1_024,
+            max: 128_000,
+            ..Default::default()
+        }),
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(
+        resolve_thinking_levels(&ThinkingSpec {
+            min: 0,
+            max: 24_576,
+            zero_allowed: true,
+            ..Default::default()
+        }),
+        vec!["minimal", "low", "medium", "high"]
+    );
+    assert!(resolve_thinking_levels(&ThinkingSpec::default()).is_empty());
+
+    // 2. Embedded snapshot covers level-based, budget-converted, non-thinking, and Devin models.
+    let catalog = embedded_thinking_catalog();
+    assert!(catalog.models_with_levels() > 100);
+
+    let input = json!({
+        "models": [
+            { "name": "models/gpt-6.3-astra" },
+            { "name": "models/claude-opus-4-6" },
+            { "name": "models/gemini-3.1-pro-preview" },
+            { "name": "models/gemini-2.5-pro" },
+            { "name": "models/claude-sonnet-4-5-20250929" },
+            { "name": "models/kimi-k2.5" },
+            { "name": "models/grok-4.7" },
+            { "name": "models/devin/swe-2-1" },
+            { "name": "models/gpt-image-1.5" },
+            { "name": "models/my-unlisted-custom-model" },
+            { "name": "models/claude-opus-5-5-high" },
+            { "name": "models/gemini-4-neon-xhigh" }
+        ]
+    });
+
+    let resp = rewrite_model_list_bytes_with_catalog(
+        &serde_json::to_vec(&input).expect("encode"),
+        &PluginConfig::default(),
+        catalog,
+        None,
+    )
+    .expect("should rewrite");
+    let rewritten: Value =
+        serde_json::from_slice(resp.body.as_deref().expect("body")).expect("json");
+    let models = rewritten["models"].as_array().expect("models");
+
+    // Level-based models get exact CPA levels (excluding ultra/persistent work modes).
+    assert_eq!(models[0]["thinking"], true);
+    assert_eq!(
+        models[0]["supportedThinkingLevels"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    assert_eq!(models[0]["defaultThinkingLevel"], "medium");
+
+    assert_eq!(models[1]["thinking"], true);
+    assert_eq!(
+        models[1]["supportedThinkingLevels"],
+        json!(["low", "medium", "high", "max"])
+    );
+
+    assert_eq!(models[2]["thinking"], true);
+    assert_eq!(
+        models[2]["supportedThinkingLevels"],
+        json!(["low", "medium", "high"])
+    );
+
+    // Budget-only models are converted to discrete levels.
+    assert_eq!(models[3]["thinking"], true);
+    assert_eq!(
+        models[3]["supportedThinkingLevels"],
+        json!(["minimal", "low", "medium", "high", "xhigh"])
+    );
+    assert_eq!(models[4]["thinking"], true);
+    assert_eq!(
+        models[4]["supportedThinkingLevels"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+
+    // Kimi, xAI, Devin models get exact levels.
+    assert_eq!(models[5]["supportedThinkingLevels"], json!(["low", "high"]));
+    assert_eq!(
+        models[6]["supportedThinkingLevels"],
+        json!(["low", "medium", "high", "xhigh"])
+    );
+    assert_eq!(
+        models[7]["supportedThinkingLevels"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+
+    // Explicit non-thinking and unlisted custom models do NOT get supportedThinkingLevels.
+    assert_eq!(models[8]["thinking"], false);
+    assert!(models[8].get("supportedThinkingLevels").is_none());
+    assert!(models[9].get("supportedThinkingLevels").is_none());
+
+    // Already-suffixed Antigravity variants keep thinking=true without redundant multi-level array.
+    assert_eq!(models[10]["thinking"], true);
+    assert!(models[10].get("supportedThinkingLevels").is_none());
+    assert_eq!(models[11]["thinking"], true);
+    assert!(models[11].get("supportedThinkingLevels").is_none());
+
+    // 3. Multi-provider intersection conservatively narrows thinking levels.
+    let custom_catalog = ThinkingCatalog::from_json_slices(
+        br#"{
+            "claude": [{ "id": "shared-model", "thinking": { "levels": ["low", "medium", "high", "max"] } }],
+            "gemini": [{ "id": "shared-model", "thinking": { "levels": ["low", "high"] } }],
+            "xai": [{ "id": "shared-model" }]
+        }"#,
+        None,
+        "test".to_string(),
+    )
+    .expect("parse custom catalog");
+
+    assert_eq!(
+        custom_catalog.lookup(
+            "shared-model",
+            Some(&["claude".to_string(), "gemini".to_string()])
+        ),
+        ThinkingLookup::WithLevels(vec!["low".to_string(), "high".to_string()])
+    );
+    assert_eq!(
+        custom_catalog.lookup(
+            "shared-model",
+            Some(&["claude".to_string(), "xai".to_string()])
+        ),
+        ThinkingLookup::NoThinking
+    );
+
+    let mut providers_by_model = HashMap::new();
+    providers_by_model.insert(
+        "shared-model".to_string(),
+        vec!["claude".to_string(), "gemini".to_string()],
+    );
+    let narrowed_resp = rewrite_model_list_bytes_with_catalog(
+        br#"{"models":[{"name":"models/shared-model"}]}"#,
+        &PluginConfig::default(),
+        &custom_catalog,
+        Some(&providers_by_model),
+    )
+    .expect("should rewrite");
+    let narrowed_json: Value =
+        serde_json::from_slice(narrowed_resp.body.as_deref().expect("body")).expect("json");
+    assert_eq!(
+        narrowed_json["models"][0]["supportedThinkingLevels"],
+        json!(["low", "high"])
+    );
+}

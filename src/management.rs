@@ -82,6 +82,10 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
     let negotiated_schema = rt.negotiated_schema();
 
     let fresh_profiles = rt.refresh_isolation_profiles_for_status(force_refresh);
+    if force_refresh && cfg.inject_thinking_metadata {
+        let _ = rt.thinking_catalog().resolve_for_model_list(&cfg, true);
+    }
+    let thinking_catalog_status = rt.thinking_catalog().status_json();
 
     let (
         mut profiles,
@@ -231,6 +235,7 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "audit_note": "Isolation audit reads on-disk auth JSON metadata via host.auth.get. Always restart CLIProxyAPI after bulk-editing proxy_url on disk so in-memory auth.ProxyURL matches.",
             },
             "config": *cfg,
+            "thinking_catalog": thinking_catalog_status,
             "advisor": {
                 "advice_calls": advice_calls,
                 "advice_handled": advice_handled,

@@ -33,6 +33,7 @@ use crate::advisor::{
     fetch_live_isolation_profiles_incremental, has_multiple_antigravity_candidates,
     is_antigravity_provider,
 };
+use crate::catalog::ThinkingCatalogCache;
 use crate::config::{
     PLUGIN_NAME, PLUGIN_VERSION, PluginConfig, build_registration, negotiate_schema_version,
 };
@@ -74,6 +75,7 @@ pub struct PluginRuntime {
     negotiated_schema: AtomicU32,
     isolation_refresh: (Mutex<RefreshCoordinator>, Condvar),
     advisor: Mutex<AdvisorState>,
+    thinking_catalog: ThinkingCatalogCache,
 }
 
 impl Default for PluginRuntime {
@@ -83,6 +85,7 @@ impl Default for PluginRuntime {
             negotiated_schema: AtomicU32::new(0),
             isolation_refresh: (Mutex::new(RefreshCoordinator::default()), Condvar::new()),
             advisor: Mutex::new(AdvisorState::default()),
+            thinking_catalog: ThinkingCatalogCache::default(),
         }
     }
 }
@@ -200,8 +203,13 @@ impl PluginRuntime {
         }
     }
 
+    pub fn thinking_catalog(&self) -> &ThinkingCatalogCache {
+        &self.thinking_catalog
+    }
+
     pub fn reset_for_shutdown(&self) {
         self.with_advisor(AdvisorState::reset);
+        self.thinking_catalog.reset();
         let (lock, condvar) = &self.isolation_refresh;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.file_meta.clear();
@@ -354,6 +362,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             rt.negotiated_schema
                 .store(effective_schema, Ordering::Release);
             rt.with_advisor(AdvisorState::invalidate_isolation_cache);
+            rt.thinking_catalog().invalidate();
 
             host_log(
                 "info",
@@ -453,7 +462,18 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 return EMPTY_OK_ENVELOPE.to_vec();
             }
             let cfg = rt.config_snapshot();
-            match catalog::rewrite_model_list_bytes(&body, &cfg) {
+            let (catalog, providers_by_model) = if cfg.inject_thinking_metadata {
+                let (cat, prov) = rt.thinking_catalog().resolve_for_model_list(&cfg, false);
+                (cat, Some(prov))
+            } else {
+                (rt.thinking_catalog().snapshot(), None)
+            };
+            match catalog::rewrite_model_list_bytes_with_catalog(
+                &body,
+                &cfg,
+                &catalog,
+                providers_by_model.as_deref(),
+            ) {
                 Some(resp) => ok_envelope_bytes(resp),
                 None => EMPTY_OK_ENVELOPE.to_vec(),
             }

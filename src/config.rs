@@ -13,9 +13,19 @@ pub const PLUGIN_REPO: &str = "https://github.com/h2yq2a2g/agy-bridge-plugin";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct PluginConfig {
-    /// Inject Google Gemini `thinking` capability boolean (and missing generation methods)
-    /// into `/v1beta/models` responses so `agy-bridge` discovers thinking models accurately.
+    /// Inject Google Gemini `thinking` capability boolean, `supportedThinkingLevels`,
+    /// `defaultThinkingLevel`, and missing generation methods into `/v1beta/models` responses
+    /// so `agy-bridge` discovers thinking models and discrete thinking levels accurately.
     pub inject_thinking_metadata: bool,
+
+    /// Optional custom URL or local file path for CLIProxyAPI's `models.json` catalog used
+    /// to resolve exact per-model `supportedThinkingLevels`. Leave empty to use CPA's official
+    /// GitHub and mirror URLs (with an embedded offline snapshot fallback), or set `"disabled"`
+    /// to use only the embedded snapshot without outbound HTTP fetches.
+    pub thinking_catalog_url: String,
+
+    /// Cache refresh interval (in seconds) for live `models.json` thinking catalog fetches.
+    pub thinking_catalog_refresh_sec: u64,
 
     /// Promote dedicated Gemini `/v1beta/models` Google Search grounding requests (carrying
     /// `googleSearch` / `googleSearchRetrieval` without `functionDeclarations`) to native
@@ -45,6 +55,8 @@ impl Default for PluginConfig {
     fn default() -> Self {
         Self {
             inject_thinking_metadata: true,
+            thinking_catalog_url: String::new(),
+            thinking_catalog_refresh_sec: 10_800,
             normalize_gemini_web_search: true,
             max_in_flight_per_auth: 2,
             session_spread_window_sec: 120,
@@ -70,6 +82,10 @@ impl PluginConfig {
             .unwrap_or_default();
         if parsed.max_in_flight_per_auth == 0 {
             parsed.max_in_flight_per_auth = 1;
+        }
+        parsed.thinking_catalog_url = parsed.thinking_catalog_url.trim().to_string();
+        if parsed.thinking_catalog_refresh_sec == 0 {
+            parsed.thinking_catalog_refresh_sec = 10_800;
         }
         Ok(parsed)
     }
@@ -101,7 +117,21 @@ pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
                     field_type: "boolean".to_string(),
                     default: Some(json!(true)),
                     enum_values: Vec::new(),
-                    description: "Inject Google Gemini `thinking` capability boolean and missing generation methods into /v1beta/models.".to_string(),
+                    description: "Inject Google Gemini `thinking`, `supportedThinkingLevels`, `defaultThinkingLevel`, and missing generation methods into /v1beta/models.".to_string(),
+                },
+                ConfigField {
+                    name: "thinking_catalog_url".to_string(),
+                    field_type: "string".to_string(),
+                    default: Some(json!("")),
+                    enum_values: Vec::new(),
+                    description: "Optional custom URL or local path for CPA models.json (empty = official GitHub + mirror with embedded fallback; 'disabled' = embedded snapshot only).".to_string(),
+                },
+                ConfigField {
+                    name: "thinking_catalog_refresh_sec".to_string(),
+                    field_type: "integer".to_string(),
+                    default: Some(json!(10_800)),
+                    enum_values: Vec::new(),
+                    description: "Refresh cadence in seconds for live models.json thinking level metadata (default 10800 = 3h).".to_string(),
                 },
                 ConfigField {
                     name: "normalize_gemini_web_search".to_string(),

@@ -35,8 +35,10 @@ pub const METHOD_MANAGEMENT_HANDLE: &str = "management.handle";
 
 // Host callback RPC methods
 pub const METHOD_HOST_LOG: &str = "host.log";
+pub const METHOD_HOST_HTTP_DO: &str = "host.http.do";
 pub const METHOD_HOST_AUTH_LIST: &str = "host.auth.list";
 pub const METHOD_HOST_AUTH_GET: &str = "host.auth.get";
+pub const METHOD_HOST_AUTH_MODELS: &str = "host.auth.models";
 
 pub type HeaderMap = BTreeMap<String, Vec<String>>;
 pub type QueryMap = BTreeMap<String, Vec<String>>;
@@ -108,6 +110,13 @@ pub unsafe fn install_host_api(host: *const CliproxyHostApi) -> Result<(), &'sta
 pub fn clear_host_api() {
     let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
     *guard = None;
+}
+
+pub fn has_host_api() -> bool {
+    HOST_API
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
 }
 
 /// Allocates a buffer owned across the C ABI boundary and writes its pointer + length to `out`.
@@ -680,6 +689,43 @@ pub struct HostAuthGetRequest<'a> {
 pub struct HostAuthGetResponse {
     #[serde(default)]
     pub json: Value,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct HostAuthModelsRequest {}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HostAuthModelsResponse {
+    #[serde(default)]
+    pub credentials: Vec<HostAuthModelsEntry>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct HostAuthModelsEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub auth_index: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostHttpRequest<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HeaderMap>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HostHttpResponse {
+    #[serde(rename = "StatusCode", default)]
+    pub status_code: i32,
+    #[serde(rename = "Body", default, with = "base64_bytes")]
+    pub body: Vec<u8>,
 }
 
 /// Case-insensitive lookup for the first non-empty value of an HTTP header map.

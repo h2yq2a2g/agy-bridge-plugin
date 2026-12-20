@@ -17,8 +17,9 @@ Lean native **CLIProxyAPI (v8.1.29+, Plugin Schema v15)** dynamic-library plugin
    - New session assignments strictly tier dedicated isolated proxies above shared/missing/invalid proxies, spread sessions across credentials (`session_spread_window_sec`), respect soft concurrency (`max_in_flight_per_auth`), and penalize recent `401`/`403`/`407`/`429`/`5xx` failures.
    - Normalizes `X-Conversation-Id` → `X-Session-Id`, clears self-referential `X-Parent-Session-Id`, and strips `X-Agy-Bridge*` headers before credential selection.
 
-4. **Lightweight `/v1beta/models` Thinking Parity (`response.intercept_after`)**
-   - Injects Google Gemini's `thinking: true/false` capability boolean and missing `supportedGenerationMethods` on `/v1beta/models` (CPA `v8.1.29`'s registry already supplies dynamic names, token limits, and modalities).
+4. **Lightweight `/v1beta/models` Thinking & Effort Levels Parity (`response.intercept_after`)**
+   - Injects Google Gemini's `thinking` boolean, exact `supportedThinkingLevels` / `defaultThinkingLevel` (sourced live from CPA's `models.json` + `devin_models.json` via `host.http.do` with a 3-hour cache and an embedded offline snapshot, intersected across active providers via `host.auth.models`, and converting budget-only models like Gemini 2.5 / Claude 4.5 using CPA's budget-clamping rules), and missing `supportedGenerationMethods` on `/v1beta/models`.
+   - Models without thinking support in CPA's catalog (or unlisted custom models) never receive `supportedThinkingLevels`.
    - **Zero SSE stream overhead:** `response_stream_interceptor` is intentionally not registered (CPA `v8.1.29` natively restores `cpaUsageMetadata` → `usageMetadata` and preserves `modelVersion`), and non-model-list execution responses skip base64 decoding immediately.
 
 5. **Read-Only Fleet Isolation Audit (`GET /v0/management/agy-bridge/status`)**
