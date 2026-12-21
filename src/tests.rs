@@ -1776,3 +1776,158 @@ fn sticky_scheduler_edge_cases_hop_limit_providers_subagents_count_tokens_pin_an
         created_before_rebind + 1
     );
 }
+
+#[test]
+fn sticky_scheduler_v021_mixed_provider_failover_exclusions_stateless_spread_and_zero_correlation_churn() {
+    let rt = PluginRuntime::default();
+    let reg = json!({
+        "config_yaml": BASE64.encode(b"sticky_session_scheduler: true\nprefer_isolated_proxy_auths: true\nblock_unproxied_antigravity_auths: true\nsession_spread_window_sec: 120\n"),
+        "schema_version": 15,
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&reg).expect("encode"),
+    );
+    rt.with_advisor(|advisor| {
+        advisor.set_isolation_profiles_for_test(vec![
+            make_profile("ag-1", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-2", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-unproxied", "antigravity", false, false, 0, "missing_proxy"),
+        ]);
+    });
+
+    let pick = |headers: Value, metadata: Value, cands: Value| -> Value {
+        let req = json!({
+            "Options": { "Headers": headers, "Metadata": metadata },
+            "Candidates": cands,
+        });
+        decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_SCHEDULER_PICK,
+            &serde_json::to_vec(&req).expect("encode"),
+        ))
+    };
+
+    // 1. Mixed-route failover stays within `antigravity` even when `gemini-cli` has 0 in-flight
+    //    and `ag-2` has higher load, preventing CPA's cross-provider signature replay rejection.
+    let ag_only = json!([
+        {"ID": "ag-1", "Provider": "antigravity", "Priority": 0}
+    ]);
+    let b0 = pick(json!({"X-Session-Id": ["mixed-sess"]}), json!({}), ag_only);
+    assert_eq!(b0["result"]["AuthID"], "ag-1");
+
+    // Put artificial in-flight pressure on ag-2 so gemini-cli would score strictly higher if mixed freely.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_INTERCEPT_AFTER,
+        &serde_json::to_vec(&json!({
+            "RequestID": "req-load-ag2",
+            "ToFormat": "antigravity",
+            "Metadata": { "selected_auth_id": "ag-2", "selection_id": "sel-ignored-in-sticky-mode" }
+        }))
+        .expect("encode"),
+    );
+
+    let mixed_after_ag1_fails = json!([
+        {"ID": "ag-2", "Provider": "antigravity", "Priority": 0},
+        {"ID": "gcli-1", "Provider": "gemini-cli", "Priority": 0},
+        {"ID": "gcli-2", "Provider": "gemini-cli", "Priority": 0}
+    ]);
+    let b1 = pick(
+        json!({"X-Session-Id": ["mixed-sess"]}),
+        json!({}),
+        mixed_after_ag1_fails,
+    );
+    assert_eq!(b1["result"]["Handled"], true);
+    assert_eq!(b1["result"]["AuthID"], "ag-2");
+
+    // Once ALL antigravity candidates are exhausted, failover crosses cleanly to gemini-cli.
+    let gcli_only = json!([
+        {"ID": "gcli-1", "Provider": "gemini-cli", "Priority": 0},
+        {"ID": "gcli-2", "Provider": "gemini-cli", "Priority": 0}
+    ]);
+    let b2 = pick(json!({"X-Session-Id": ["mixed-sess"]}), json!({}), gcli_only);
+    assert_eq!(b2["result"]["Handled"], true);
+    assert!(b2["result"]["AuthID"].as_str().expect("gcli").starts_with("gcli-"));
+
+    // Clear artificial load on ag-2.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_COMPLETE,
+        &serde_json::to_vec(&json!({
+            "RequestID": "req-load-ag2",
+            "Metadata": { "selected_auth_id": "ag-2", "selection_id": "sel-ignored-in-sticky-mode" }
+        }))
+        .expect("encode"),
+    );
+
+    // 2. Mixed route with blocked Antigravity + clean non-Antigravity preserves ExcludeCandidates
+    //    when declining on countTokens and stateless requests.
+    let mixed_blocked = json!([
+        {"ID": "ag-unproxied", "Provider": "antigravity", "Priority": 0},
+        {"ID": "gcli-1", "Provider": "gemini-cli", "Priority": 0}
+    ]);
+    let ct_resp = pick(
+        json!({}),
+        json!({"_count_tokens_operation": true}),
+        mixed_blocked.clone(),
+    );
+    assert_eq!(ct_resp["result"]["Handled"], false);
+    assert_eq!(ct_resp["result"]["ExcludeCandidates"], json!(["ag-unproxied"]));
+
+    let stateless_mixed = pick(json!({}), json!({}), mixed_blocked);
+    assert_eq!(stateless_mixed["result"]["Handled"], false);
+    assert_eq!(
+        stateless_mixed["result"]["ExcludeCandidates"],
+        json!(["ag-unproxied"])
+    );
+
+    // 3. Stateless Antigravity requests (no X-Session-Id) spread across distinct accounts via last_bound_at.
+    let rt_spread = PluginRuntime::default();
+    let _ = dispatch_with_runtime(
+        &rt_spread,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&reg).expect("encode"),
+    );
+    rt_spread.with_advisor(|advisor| {
+        advisor.set_isolation_profiles_for_test(vec![
+            make_profile("ag-a", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-b", "antigravity", true, false, 0, "isolated"),
+        ]);
+    });
+    let two_ag = json!([
+        {"ID": "ag-a", "Provider": "antigravity", "Priority": 0},
+        {"ID": "ag-b", "Provider": "antigravity", "Priority": 0}
+    ]);
+    let s1 = decode_envelope(&dispatch_with_runtime(
+        &rt_spread,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({"Options": {}, "Candidates": two_ag})).expect("encode"),
+    ));
+    let s2 = decode_envelope(&dispatch_with_runtime(
+        &rt_spread,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({"Options": {}, "Candidates": two_ag})).expect("encode"),
+    ));
+    assert_eq!(s1["result"]["Handled"], true);
+    assert_eq!(s2["result"]["Handled"], true);
+    assert_ne!(s1["result"]["AuthID"], s2["result"]["AuthID"]);
+
+    // 4. In sticky scheduler mode, selection_to_auth / pending_outcomes stay completely empty
+    //    (zero wasted correlation allocations on request_after / complete / usage hooks).
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "SelectionID": "sel-usage-ignored",
+            "AuthID": "ag-1",
+            "Failed": false
+        }))
+        .expect("encode"),
+    );
+    assert_eq!(
+        rt.with_advisor(|a| a.selection_correlation_len_for_test()),
+        0
+    );
+}

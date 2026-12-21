@@ -211,6 +211,7 @@ pub struct AdvisorState {
     active_requests: HashMap<String, ActiveRequest>,
     selection_to_auth: HashMap<String, SelectionAuthMapping>,
     pending_outcomes: HashMap<String, Vec<PendingOutcome>>,
+    observe_binding_outcomes: bool,
     sticky_sessions: HashMap<String, StickySessionEntry>,
     sticky_ttl: Duration,
     pub auth_stats: HashMap<String, AuthRuntimeStats>,
@@ -241,6 +242,7 @@ impl Default for AdvisorState {
             active_requests: HashMap::new(),
             selection_to_auth: HashMap::new(),
             pending_outcomes: HashMap::new(),
+            observe_binding_outcomes: true,
             sticky_sessions: HashMap::new(),
             sticky_ttl: DEFAULT_STICKY_SESSION_TTL,
             auth_stats: HashMap::new(),
@@ -276,9 +278,18 @@ impl AdvisorState {
 
     pub fn sync_sticky_config(&mut self, cfg: &PluginConfig) {
         self.sticky_ttl = Duration::from_secs(cfg.sticky_session_ttl_sec.max(60));
-        if !cfg.sticky_session_scheduler {
+        self.observe_binding_outcomes = !cfg.sticky_session_scheduler;
+        if cfg.sticky_session_scheduler {
+            self.selection_to_auth.clear();
+            self.pending_outcomes.clear();
+        } else {
             self.sticky_sessions.clear();
         }
+    }
+
+    #[cfg(test)]
+    pub fn selection_correlation_len_for_test(&self) -> usize {
+        self.selection_to_auth.len() + self.pending_outcomes.len()
     }
 
     pub fn active_sticky_session_count(&self, now: Instant) -> usize {
@@ -511,6 +522,9 @@ impl AdvisorState {
     }
 
     fn record_selection_auth(&mut self, selection_id: &str, auth_id: &str, now: Instant) {
+        if !self.observe_binding_outcomes {
+            return;
+        }
         let sel = selection_id.trim();
         let aid = auth_id.trim();
         if sel.is_empty() || aid.is_empty() {
@@ -862,7 +876,7 @@ impl AdvisorState {
                     );
                 }
             }
-            return (SchedulerPickResponse::default(), None);
+            return (decline_with_exclusions(blocked_ids), None);
         }
 
         // Resolve effective session key (falling back to parent session only when subagent
@@ -878,16 +892,20 @@ impl AdvisorState {
             // Antigravity pools, otherwise delegate to CPA's native routing.strategy.
             let has_ag = eligible.iter().any(|c| is_antigravity_provider(&c.provider));
             if !has_ag || (eligible.len() < 2 && blocked_ids.is_empty()) {
-                return (SchedulerPickResponse::default(), None);
+                return (decline_with_exclusions(blocked_ids), None);
             }
             let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
             let Some(chosen) = chosen else {
-                return (SchedulerPickResponse::default(), None);
+                return (decline_with_exclusions(blocked_ids), None);
             };
+            let chosen_id = chosen.id.clone();
             self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+            let stats = self.auth_stats.entry(chosen_id.clone()).or_default();
+            stats.last_bound_at = Some(now);
+            stats.touch(now);
             return (
                 SchedulerPickResponse {
-                    auth_id: chosen.id.clone(),
+                    auth_id: chosen_id,
                     handled: true,
                     ..SchedulerPickResponse::default()
                 },
@@ -897,7 +915,7 @@ impl AdvisorState {
 
         // 1. Check existing non-expired binding for this session within the eligible providers.
         let existing_match = self.lookup_live_binding_state(&sid, &eligible_providers, now, ttl);
-        if let Some((bound_auth_id, failover_hops)) = existing_match {
+        if let Some((bound_auth_id, bound_provider, failover_hops)) = existing_match {
             if let Some(hit) = eligible.iter().copied().find(|c| c.id == bound_auth_id) {
                 self.touch_sticky_binding(&sid, &hit.id, &canonical_provider(&hit.provider), now);
                 self.total_sticky_hits = self.total_sticky_hits.saturating_add(1);
@@ -936,10 +954,24 @@ impl AdvisorState {
                 );
             }
 
+            // Prefer same-provider candidates first on mixed routes so Antigravity requests
+            // carrying thought signatures stay within Antigravity (avoiding CPA's cross-provider
+            // replay rejection) whenever another healthy same-provider credential exists.
+            let same_provider: Vec<&SchedulerAuthCandidate> = eligible
+                .iter()
+                .copied()
+                .filter(|c| canonical_provider(&c.provider) == bound_provider)
+                .collect();
+            let failover_pool: &[&SchedulerAuthCandidate] = if same_provider.is_empty() {
+                &eligible
+            } else {
+                &same_provider
+            };
+
             // Rebind seamlessly to the next best healthy candidate (Acc #1 -> #2 -> #3 -> ... -> #N).
-            let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
+            let (chosen, _, warning) = self.select_best_scored(failover_pool, cfg, now);
             let Some(chosen) = chosen else {
-                return (SchedulerPickResponse::default(), None);
+                return (decline_with_exclusions(blocked_ids), None);
             };
             let chosen_id = chosen.id.clone();
             let chosen_provider = canonical_provider(&chosen.provider);
@@ -1004,7 +1036,7 @@ impl AdvisorState {
         // 3. Brand-new session: score candidates and pin to the best healthy credential.
         let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
         let Some(chosen) = chosen else {
-            return (SchedulerPickResponse::default(), None);
+            return (decline_with_exclusions(blocked_ids), None);
         };
         let chosen_id = chosen.id.clone();
         let chosen_provider = canonical_provider(&chosen.provider);
@@ -1111,7 +1143,7 @@ impl AdvisorState {
         eligible_providers: &HashSet<String>,
         now: Instant,
         ttl: Duration,
-    ) -> Option<(String, usize)> {
+    ) -> Option<(String, String, usize)> {
         let entry = self.sticky_sessions.get_mut(sid)?;
         entry
             .bindings
@@ -1125,7 +1157,7 @@ impl AdvisorState {
             .iter()
             .filter(|b| eligible_providers.contains(&b.provider))
             .max_by_key(|b| b.last_used_at)
-            .map(|b| (b.auth_id.clone(), b.failover_hops))
+            .map(|b| (b.auth_id.clone(), b.provider.clone(), b.failover_hops))
     }
 
     fn peek_healthy_sticky_auth(
@@ -1500,6 +1532,14 @@ pub fn has_multiple_antigravity_candidates(req: &SchedulerPickRequest) -> bool {
             .count()
             >= 2
     })
+}
+
+fn decline_with_exclusions(blocked_ids: Vec<String>) -> SchedulerPickResponse {
+    SchedulerPickResponse {
+        handled: false,
+        exclude_candidates: blocked_ids,
+        ..SchedulerPickResponse::default()
+    }
 }
 
 fn canonical_provider(provider: &str) -> String {

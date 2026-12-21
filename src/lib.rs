@@ -385,11 +385,14 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             });
             let registration = build_registration(lifecycle.schema_version, &parsed);
 
+            // Publish config before updating advisor state so concurrent picks immediately see
+            // the new mode and never repopulate cleared sticky/correlation maps across the toggle.
+            rt.set_config(parsed);
+            let active_cfg = rt.config_snapshot();
             rt.with_advisor(|advisor| {
-                advisor.sync_sticky_config(&parsed);
+                advisor.sync_sticky_config(&active_cfg);
                 advisor.invalidate_isolation_cache();
             });
-            rt.set_config(parsed);
             rt.negotiated_schema
                 .store(effective_schema, Ordering::Release);
             rt.thinking_catalog().invalidate();
