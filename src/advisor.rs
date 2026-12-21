@@ -24,6 +24,8 @@ const CORRELATION_TTL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_STICKY_SESSION_TTL: Duration = Duration::from_secs(5_400);
 const ISOLATION_CACHE_TTL: Duration = Duration::from_secs(180);
 const ISOLATION_ERROR_BACKOFF: Duration = Duration::from_secs(15);
+const UNKNOWN_AUTH_NEGATIVE_TTL: Duration = Duration::from_secs(30);
+const MAX_UNKNOWN_AUTH_CACHE: usize = 512;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 const PRUNE_SIZE_THRESHOLD: usize = 256;
 const MAX_ACTIVE_REQUESTS: usize = 16_384;
@@ -162,6 +164,8 @@ struct IsolationCache {
     generation: u64,
     refreshed_at: Option<Instant>,
     last_failed_at: Option<Instant>,
+    unknown_auth_checked_at: HashMap<String, Instant>,
+    unknown_auth_overflow_at: Option<Instant>,
     profiles_by_id: HashMap<String, AuthIsolationProfile>,
 }
 
@@ -587,10 +591,15 @@ impl AdvisorState {
         self.isolation_cache.generation = self.isolation_cache.generation.wrapping_add(1);
         self.isolation_cache.refreshed_at = None;
         self.isolation_cache.last_failed_at = None;
+        self.isolation_cache.unknown_auth_checked_at.clear();
+        self.isolation_cache.unknown_auth_overflow_at = None;
     }
 
     pub fn needs_isolation_refresh(&self) -> bool {
-        let now = Instant::now();
+        self.needs_isolation_refresh_at(Instant::now())
+    }
+
+    fn needs_isolation_refresh_at(&self, now: Instant) -> bool {
         if self
             .isolation_cache
             .refreshed_at
@@ -608,20 +617,180 @@ impl AdvisorState {
         true
     }
 
+    /// Checks whether the isolation cache should be refreshed for a single selected `auth_id`
+    /// (zero-alloc on warm cache hits). Triggers an immediate incremental refresh when an
+    /// Antigravity `auth_id` was hot-added since the last refresh, bounded by a 30s per-ID
+    /// negative cache here and a 2s global minimum gap inside `RefreshCoordinator`.
+    ///
+    /// Returns `(needs_refresh, wait_if_in_flight, generation, missing_ids)`.
+    pub fn plan_isolation_refresh_for_auth_id(
+        &self,
+        auth_id: Option<&str>,
+        now: Instant,
+    ) -> (bool, bool, u64, Vec<String>) {
+        if self.needs_isolation_refresh_at(now) {
+            return (
+                true,
+                !self.has_cached_isolation_profiles(),
+                self.isolation_cache.generation,
+                Vec::new(),
+            );
+        }
+        let Some(raw_id) = auth_id else {
+            return (false, false, self.isolation_cache.generation, Vec::new());
+        };
+        let id = raw_id.trim();
+        if id.is_empty()
+            || self.isolation_cache.profiles_by_id.contains_key(id)
+            || self.is_unknown_auth_suppressed(id, now)
+            || self.in_isolation_error_or_overflow_backoff(now)
+        {
+            return (false, false, self.isolation_cache.generation, Vec::new());
+        }
+        (
+            true,
+            true,
+            self.isolation_cache.generation,
+            vec![id.to_string()],
+        )
+    }
+
+    /// Same as [`Self::plan_isolation_refresh_for_auth_id`], scanning candidate lists for any
+    /// hot-added Antigravity credential not yet in `profiles_by_id` (zero-alloc on warm cache hits).
+    pub fn plan_isolation_refresh_for_candidates(
+        &self,
+        candidates: Option<&[SchedulerAuthCandidate]>,
+        now: Instant,
+    ) -> (bool, bool, u64, Vec<String>) {
+        if self.needs_isolation_refresh_at(now) {
+            return (
+                true,
+                !self.has_cached_isolation_profiles(),
+                self.isolation_cache.generation,
+                Vec::new(),
+            );
+        }
+        let Some(list) = candidates else {
+            return (false, false, self.isolation_cache.generation, Vec::new());
+        };
+        if self.in_isolation_error_or_overflow_backoff(now) {
+            return (false, false, self.isolation_cache.generation, Vec::new());
+        }
+        let mut seen: Option<HashSet<&str>> = None;
+        let mut missing_ids: Vec<String> = Vec::new();
+        for cand in list {
+            if !is_antigravity_provider(&cand.provider) {
+                continue;
+            }
+            let id = cand.id.trim();
+            if id.is_empty()
+                || self.isolation_cache.profiles_by_id.contains_key(id)
+                || self.is_unknown_auth_suppressed(id, now)
+            {
+                continue;
+            }
+            let set = seen.get_or_insert_with(HashSet::new);
+            if set.insert(id) {
+                missing_ids.push(id.to_string());
+                if missing_ids.len() >= MAX_UNKNOWN_AUTH_CACHE {
+                    break;
+                }
+            }
+        }
+        if missing_ids.is_empty() {
+            return (false, false, self.isolation_cache.generation, Vec::new());
+        }
+        (true, true, self.isolation_cache.generation, missing_ids)
+    }
+
+    fn is_unknown_auth_suppressed(&self, id: &str, now: Instant) -> bool {
+        self.isolation_cache
+            .unknown_auth_checked_at
+            .get(id)
+            .is_some_and(|ts| now.saturating_duration_since(*ts) < UNKNOWN_AUTH_NEGATIVE_TTL)
+    }
+
+    fn in_isolation_error_or_overflow_backoff(&self, now: Instant) -> bool {
+        self.isolation_cache
+            .last_failed_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) < ISOLATION_ERROR_BACKOFF)
+            || self
+                .isolation_cache
+                .unknown_auth_overflow_at
+                .is_some_and(|ts| now.saturating_duration_since(ts) < UNKNOWN_AUTH_NEGATIVE_TTL)
+    }
+
     /// Swaps a pre-built profile map into the cache in O(1) and returns the previous map
     /// so the caller can drop it AFTER releasing the advisor mutex.
     pub fn swap_isolation_profiles_if_gen(
         &mut self,
+        new_map: HashMap<String, AuthIsolationProfile>,
+        expected_gen: u64,
+    ) -> Option<HashMap<String, AuthIsolationProfile>> {
+        self.swap_isolation_profiles_with_checked_missing(new_map, expected_gen, &[])
+    }
+
+    pub fn swap_isolation_profiles_with_checked_missing(
+        &mut self,
         mut new_map: HashMap<String, AuthIsolationProfile>,
         expected_gen: u64,
+        checked_missing_ids: &[String],
     ) -> Option<HashMap<String, AuthIsolationProfile>> {
         if self.isolation_cache.generation != expected_gen {
             return None;
         }
+        let now = Instant::now();
+        // Clear any previously negative-cached IDs that are now present in the refreshed map,
+        // and prune expired negative-cache entries.
+        self.isolation_cache
+            .unknown_auth_checked_at
+            .retain(|id, ts| {
+                !new_map.contains_key(id)
+                    && now.saturating_duration_since(*ts) < UNKNOWN_AUTH_NEGATIVE_TTL
+            });
+        if self
+            .isolation_cache
+            .unknown_auth_overflow_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) >= UNKNOWN_AUTH_NEGATIVE_TTL)
+        {
+            self.isolation_cache.unknown_auth_overflow_at = None;
+        }
+        for id in checked_missing_ids {
+            if !new_map.contains_key(id)
+                && !self.isolation_cache.unknown_auth_checked_at.contains_key(id)
+            {
+                if self.isolation_cache.unknown_auth_checked_at.len() >= MAX_UNKNOWN_AUTH_CACHE {
+                    // Stop inserting rather than evicting live entries (which would thrash on
+                    // >512 missing IDs); suppress further unknown-ID probes for UNKNOWN_AUTH_NEGATIVE_TTL.
+                    self.isolation_cache.unknown_auth_overflow_at = Some(now);
+                    break;
+                }
+                self.isolation_cache
+                    .unknown_auth_checked_at
+                    .insert(id.clone(), now);
+            }
+        }
         std::mem::swap(&mut self.isolation_cache.profiles_by_id, &mut new_map);
-        self.isolation_cache.refreshed_at = Some(Instant::now());
+        self.isolation_cache.refreshed_at = Some(now);
         self.isolation_cache.last_failed_at = None;
         Some(new_map)
+    }
+
+    #[cfg(test)]
+    pub fn set_isolation_cache_failed_at_for_test(&mut self, last_failed_at: Option<Instant>) {
+        self.isolation_cache.last_failed_at = last_failed_at;
+    }
+
+    #[cfg(test)]
+    pub fn has_unknown_auth_negative_entry_for_test(&self, id: &str) -> bool {
+        self.isolation_cache.unknown_auth_checked_at.contains_key(id)
+    }
+
+    #[cfg(test)]
+    pub fn unknown_auth_overflow_active_for_test(&self, now: Instant) -> bool {
+        self.isolation_cache
+            .unknown_auth_overflow_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) < UNKNOWN_AUTH_NEGATIVE_TTL)
     }
 
     pub fn record_isolation_refresh_failure(&mut self, expected_gen: u64) {
@@ -1438,6 +1607,17 @@ impl AdvisorState {
             );
         }
 
+        self.isolation_cache
+            .unknown_auth_checked_at
+            .retain(|_, ts| now.saturating_duration_since(*ts) < UNKNOWN_AUTH_NEGATIVE_TTL);
+        if self
+            .isolation_cache
+            .unknown_auth_overflow_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) >= UNKNOWN_AUTH_NEGATIVE_TTL)
+        {
+            self.isolation_cache.unknown_auth_overflow_at = None;
+        }
+
         if self.auth_stats.len() > stats_cap {
             self.prune_idle_auth_stats(now, stats_cap);
         }
@@ -1645,17 +1825,23 @@ fn parse_binding_outcome_kind(raw: &str) -> Option<BindingOutcomeKind> {
     }
 }
 
-fn extract_selected_auth_id(metadata: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+pub fn extract_selected_auth_id_ref(
+    metadata: Option<&serde_json::Map<String, Value>>,
+) -> Option<&str> {
     let map = metadata?;
     for key in ["selected_auth_id", "auth_id"] {
         if let Some(val) = map.get(key).and_then(Value::as_str) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some(trimmed);
             }
         }
     }
     None
+}
+
+fn extract_selected_auth_id(metadata: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+    extract_selected_auth_id_ref(metadata).map(str::to_string)
 }
 
 fn extract_selection_id_from_metadata(

@@ -26,12 +26,13 @@ use crate::abi::{
     METHOD_USAGE_HANDLE, ManagementRequest, RequestCompletion, RequestInterceptRequest,
     RequestTransformRequest, ResponseInterceptRequest, RpcLifecycleRequest, SchedulerPickRequest,
     SessionBindingOutcomeEvent, UsageRecord, c_str_to_str, clear_host_api, decode_base64_opt,
-    err_envelope_bytes, free_buffer, host_log, install_host_api, ok_envelope_bytes, write_buffer,
+    err_envelope_bytes, free_buffer, has_host_api, host_log, install_host_api, ok_envelope_bytes,
+    write_buffer,
 };
 use crate::advisor::{
     AdvisorState, AuthIsolationProfile, CachedAuthFileMeta, build_profile_map,
-    fetch_live_isolation_profiles_incremental, has_any_antigravity_candidate,
-    has_multiple_antigravity_candidates, is_antigravity_provider,
+    extract_selected_auth_id_ref, fetch_live_isolation_profiles_incremental,
+    has_any_antigravity_candidate, has_multiple_antigravity_candidates, is_antigravity_provider,
 };
 use crate::catalog::ThinkingCatalogCache;
 use crate::config::{
@@ -40,12 +41,14 @@ use crate::config::{
 
 const EMPTY_OK_ENVELOPE: &[u8] = br#"{"ok":true,"result":{}}"#;
 const COLD_START_REFRESH_WAIT: Duration = Duration::from_millis(2_000);
+const UNKNOWN_AUTH_REFRESH_MIN_GAP: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct RefreshCoordinator {
     in_flight: bool,
     generation: u64,
     last_included_non_active: bool,
+    last_unknown_refresh_at: Option<Instant>,
     file_meta: HashMap<String, CachedAuthFileMeta>,
 }
 
@@ -123,18 +126,43 @@ impl PluginRuntime {
         }
     }
 
-    fn refresh_isolation_cache_if_stale(&self) {
-        let (needs_refresh, is_cold, start_gen) = self.with_advisor(|advisor| {
-            (
-                advisor.needs_isolation_refresh(),
-                !advisor.has_cached_isolation_profiles(),
-                advisor.isolation_cache_generation(),
-            )
-        });
+    fn refresh_isolation_cache_for_auth_id(&self, auth_id: Option<&str>) {
+        if !has_host_api() {
+            return;
+        }
+        let now = Instant::now();
+        let (needs_refresh, wait_if_in_flight, start_gen, missing_ids) =
+            self.with_advisor(|advisor| advisor.plan_isolation_refresh_for_auth_id(auth_id, now));
         if !needs_refresh {
             return;
         }
-        let _ = self.run_single_flight_isolation_refresh(false, is_cold, start_gen);
+        let _ = self.run_single_flight_isolation_refresh(
+            false,
+            wait_if_in_flight,
+            start_gen,
+            &missing_ids,
+        );
+    }
+
+    fn refresh_isolation_cache_for_candidates(
+        &self,
+        candidates: Option<&[crate::abi::SchedulerAuthCandidate]>,
+    ) {
+        if !has_host_api() {
+            return;
+        }
+        let now = Instant::now();
+        let (needs_refresh, wait_if_in_flight, start_gen, missing_ids) = self
+            .with_advisor(|advisor| advisor.plan_isolation_refresh_for_candidates(candidates, now));
+        if !needs_refresh {
+            return;
+        }
+        let _ = self.run_single_flight_isolation_refresh(
+            false,
+            wait_if_in_flight,
+            start_gen,
+            &missing_ids,
+        );
     }
 
     pub fn refresh_isolation_profiles_for_status(
@@ -159,7 +187,7 @@ impl PluginRuntime {
         if !force_refresh && !needs_refresh && !is_cold && !missing_full_scan {
             return None;
         }
-        self.run_single_flight_isolation_refresh(true, true, start_gen)
+        self.run_single_flight_isolation_refresh(true, true, start_gen, &[])
     }
 
     fn run_single_flight_isolation_refresh(
@@ -167,7 +195,31 @@ impl PluginRuntime {
         include_non_active: bool,
         wait_if_in_flight: bool,
         start_gen: u64,
+        checked_missing_ids: &[String],
     ) -> Option<Vec<AuthIsolationProfile>> {
+        self.run_single_flight_isolation_refresh_with(
+            include_non_active,
+            wait_if_in_flight,
+            start_gen,
+            checked_missing_ids,
+            fetch_live_isolation_profiles_incremental,
+        )
+    }
+
+    pub(crate) fn run_single_flight_isolation_refresh_with<F>(
+        &self,
+        include_non_active: bool,
+        wait_if_in_flight: bool,
+        start_gen: u64,
+        checked_missing_ids: &[String],
+        fetcher: F,
+    ) -> Option<Vec<AuthIsolationProfile>>
+    where
+        F: FnOnce(
+            bool,
+            &mut HashMap<String, CachedAuthFileMeta>,
+        ) -> Result<Vec<AuthIsolationProfile>, String>,
+    {
         let (lock, condvar) = &self.isolation_refresh;
         let (mut meta_snapshot, refresh_gen) = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -193,6 +245,16 @@ impl PluginRuntime {
                     return None;
                 }
             }
+            if !checked_missing_ids.is_empty() {
+                let now = Instant::now();
+                if guard
+                    .last_unknown_refresh_at
+                    .is_some_and(|ts| now.saturating_duration_since(ts) < UNKNOWN_AUTH_REFRESH_MIN_GAP)
+                {
+                    return None;
+                }
+                guard.last_unknown_refresh_at = Some(now);
+            }
             guard.in_flight = true;
             (guard.file_meta.clone(), guard.generation)
         };
@@ -205,13 +267,17 @@ impl PluginRuntime {
             updated_meta: None,
         };
 
-        match fetch_live_isolation_profiles_incremental(include_non_active, &mut meta_snapshot) {
+        match fetcher(include_non_active, &mut meta_snapshot) {
             Ok(profiles) => {
                 refresh_guard.updated_meta = Some(meta_snapshot);
                 // Build map outside advisor lock, swap in O(1), and drop the old map outside the lock.
                 let new_map = build_profile_map(profiles.clone());
                 let old_map = self.with_advisor(|advisor| {
-                    advisor.swap_isolation_profiles_if_gen(new_map, start_gen)
+                    advisor.swap_isolation_profiles_with_checked_missing(
+                        new_map,
+                        start_gen,
+                        checked_missing_ids,
+                    )
                 });
                 drop(old_map);
                 Some(profiles)
@@ -235,6 +301,7 @@ impl PluginRuntime {
         guard.generation = guard.generation.wrapping_add(1);
         guard.file_meta.clear();
         guard.last_included_non_active = false;
+        guard.last_unknown_refresh_at = None;
         guard.in_flight = false;
         condvar.notify_all();
     }
@@ -393,6 +460,14 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 advisor.sync_sticky_config(&active_cfg);
                 advisor.invalidate_isolation_cache();
             });
+            {
+                let mut guard = rt
+                    .isolation_refresh
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.last_unknown_refresh_at = None;
+            }
             rt.negotiated_schema
                 .store(effective_schema, Ordering::Release);
             rt.thinking_catalog().invalidate();
@@ -455,7 +530,8 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             if (cfg.block_unproxied_antigravity_auths || cfg.block_shared_proxy_antigravity_auths)
                 && (req.to_format.is_empty() || is_antigravity_provider(&req.to_format))
             {
-                rt.refresh_isolation_cache_if_stale();
+                let selected_id = extract_selected_auth_id_ref(req.metadata.as_ref());
+                rt.refresh_isolation_cache_for_auth_id(selected_id);
                 if let Some((block_resp, warn_msg)) =
                     rt.with_advisor(|advisor| advisor.check_outbound_proxy_guard(&req, &cfg))
                 {
@@ -527,7 +603,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                     || cfg.block_unproxied_antigravity_auths
                     || cfg.block_shared_proxy_antigravity_auths;
                 if needs_isolation && has_any_antigravity_candidate(&req) {
-                    rt.refresh_isolation_cache_if_stale();
+                    rt.refresh_isolation_cache_for_candidates(req.candidates.as_deref());
                 }
                 let (resp, maybe_warn) =
                     rt.with_advisor(|advisor| advisor.pick_sticky_session(&req, &cfg));
@@ -537,7 +613,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 return ok_envelope_bytes(resp);
             }
             if cfg.prefer_isolated_proxy_auths && has_multiple_antigravity_candidates(&req) {
-                rt.refresh_isolation_cache_if_stale();
+                rt.refresh_isolation_cache_for_candidates(req.candidates.as_deref());
             }
             let (resp, maybe_warn) =
                 rt.with_advisor(|advisor| advisor.pick_session_binding(&req, &cfg));

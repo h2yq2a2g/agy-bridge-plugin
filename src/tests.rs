@@ -1931,3 +1931,363 @@ fn sticky_scheduler_v021_mixed_provider_failover_exclusions_stateless_spread_and
         0
     );
 }
+
+#[test]
+fn hot_added_unknown_antigravity_auth_triggers_refresh_with_negative_cache_and_backoff() {
+    use crate::abi::SchedulerAuthCandidate;
+    use std::time::{Duration, Instant};
+
+    let rt = PluginRuntime::default();
+    let now = Instant::now();
+
+    // Seed warm cache with only ag-1.
+    rt.with_advisor(|a| {
+        a.set_isolation_profiles_for_test(vec![make_profile(
+            "ag-1",
+            "antigravity",
+            true,
+            false,
+            0,
+            "isolated",
+        )]);
+    });
+
+    // Warm known auth -> no refresh needed, wait_if_in_flight=false.
+    let (needs, wait, _, missing) =
+        rt.with_advisor(|a| a.plan_isolation_refresh_for_auth_id(Some("ag-1"), now));
+    assert!(!needs);
+    assert!(!wait);
+    assert!(missing.is_empty());
+
+    // Hot-added unknown auth -> triggers immediate refresh with wait_if_in_flight=true.
+    let (needs, wait, cache_gen, missing) =
+        rt.with_advisor(|a| a.plan_isolation_refresh_for_auth_id(Some("ag-new"), now));
+    assert!(needs);
+    assert!(wait);
+    assert_eq!(missing, vec!["ag-new".to_string()]);
+
+    // Non-Antigravity unknown candidate is ignored; unknown Antigravity candidate is collected.
+    let cands = vec![
+        SchedulerAuthCandidate {
+            id: "codex-new".to_string(),
+            provider: "codex".to_string(),
+            priority: 0,
+        },
+        SchedulerAuthCandidate {
+            id: "ag-1".to_string(),
+            provider: "antigravity".to_string(),
+            priority: 0,
+        },
+        SchedulerAuthCandidate {
+            id: "ag-new-2".to_string(),
+            provider: "antigravity".to_string(),
+            priority: 0,
+        },
+        SchedulerAuthCandidate {
+            id: "ag-new-2".to_string(),
+            provider: "antigravity".to_string(),
+            priority: 0,
+        },
+    ];
+    let (needs_c, wait_c, _, missing_c) =
+        rt.with_advisor(|a| a.plan_isolation_refresh_for_candidates(Some(&cands), now));
+    assert!(needs_c);
+    assert!(wait_c);
+    assert_eq!(missing_c, vec!["ag-new-2".to_string()]);
+
+    // After refresh completes and `ag-missing` is still absent from the host map,
+    // it is negatively cached for 30s so repeated requests do NOT spam host.auth.list.
+    rt.with_advisor(|a| {
+        let map = crate::advisor::build_profile_map(vec![make_profile(
+            "ag-1",
+            "antigravity",
+            true,
+            false,
+            0,
+            "isolated",
+        )]);
+        let _ = a.swap_isolation_profiles_with_checked_missing(
+            map,
+            cache_gen,
+            &["ag-missing".to_string()],
+        );
+    });
+    let (needs_suppressed, _, _, _) =
+        rt.with_advisor(|a| a.plan_isolation_refresh_for_auth_id(Some("ag-missing"), now));
+    assert!(!needs_suppressed);
+
+    // After negative TTL expires, `ag-missing` is eligible for re-check again.
+    let (needs_after_ttl, _, _, missing_after_ttl) = rt.with_advisor(|a| {
+        a.plan_isolation_refresh_for_auth_id(Some("ag-missing"), now + Duration::from_secs(31))
+    });
+    assert!(needs_after_ttl);
+    assert_eq!(missing_after_ttl, vec!["ag-missing".to_string()]);
+
+    // If `ag-missing` appears in a later refresh, its negative cache entry is cleared immediately.
+    rt.with_advisor(|a| {
+        assert!(a.has_unknown_auth_negative_entry_for_test("ag-missing"));
+        let map = crate::advisor::build_profile_map(vec![
+            make_profile("ag-1", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-missing", "antigravity", false, false, 0, "missing_proxy"),
+        ]);
+        let _ = a.swap_isolation_profiles_with_checked_missing(map, cache_gen, &[]);
+        assert!(!a.has_unknown_auth_negative_entry_for_test("ag-missing"));
+    });
+
+    // Stale `expected_gen` is rejected without mutating cached profiles or negative cache.
+    rt.with_advisor(|a| {
+        let map = crate::advisor::build_profile_map(vec![make_profile(
+            "ag-stale",
+            "antigravity",
+            true,
+            false,
+            0,
+            "isolated",
+        )]);
+        assert!(
+            a.swap_isolation_profiles_with_checked_missing(
+                map,
+                cache_gen.wrapping_add(99),
+                &["ag-should-not-cache".to_string()],
+            )
+            .is_none()
+        );
+        assert!(!a.has_unknown_auth_negative_entry_for_test("ag-should-not-cache"));
+    });
+
+    // During refresh error backoff (15s), unknown auths do not trigger refresh storms.
+    rt.with_advisor(|a| a.set_isolation_cache_failed_at_for_test(Some(now)));
+    let (needs_backoff, _, _, _) =
+        rt.with_advisor(|a| a.plan_isolation_refresh_for_auth_id(Some("ag-err"), now));
+    assert!(!needs_backoff);
+
+    // Overflow (>512 missing IDs) triggers negative-cache overflow backoff instead of thrashing.
+    rt.with_advisor(|a| {
+        a.invalidate_isolation_cache();
+        let cur_gen = a.isolation_cache_generation();
+        let many_missing: Vec<String> = (0..520).map(|i| format!("ag-miss-{i}")).collect();
+        let map = crate::advisor::build_profile_map(vec![make_profile(
+            "ag-1",
+            "antigravity",
+            true,
+            false,
+            0,
+            "isolated",
+        )]);
+        let _ = a.swap_isolation_profiles_with_checked_missing(map, cur_gen, &many_missing);
+        assert!(a.unknown_auth_overflow_active_for_test(now));
+        let (needs_overflow, _, _, _) =
+            a.plan_isolation_refresh_for_auth_id(Some("ag-miss-519"), now);
+        assert!(!needs_overflow);
+        // Clears automatically after UNKNOWN_AUTH_NEGATIVE_TTL.
+        let (needs_after_overflow, _, _, _) = a.plan_isolation_refresh_for_auth_id(
+            Some("ag-miss-519"),
+            now + Duration::from_secs(31),
+        );
+        assert!(needs_after_overflow);
+    });
+
+    // Invalidating isolation cache clears negative cache entries and overflow backoff.
+    rt.with_advisor(|a| {
+        assert!(a.has_unknown_auth_negative_entry_for_test("ag-miss-0"));
+        a.invalidate_isolation_cache();
+        assert!(!a.has_unknown_auth_negative_entry_for_test("ag-miss-0"));
+        assert!(!a.unknown_auth_overflow_active_for_test(now));
+    });
+}
+
+#[test]
+fn refresh_coordinator_enforces_2s_gap_for_unknown_auth_and_waits_when_in_flight() {
+    use crate::abi::METHOD_PLUGIN_RECONFIGURE;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let rt = Arc::new(PluginRuntime::default());
+    let reg = json!({
+        "config_yaml": BASE64.encode(b"sticky_session_scheduler: true\nblock_unproxied_antigravity_auths: true\n"),
+        "schema_version": 15,
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&reg).expect("encode"),
+    );
+
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let start_gen = rt.with_advisor(|a| a.isolation_cache_generation());
+
+    // 1. Initial refresh populates cache with ag-1 only.
+    let res1 = rt.run_single_flight_isolation_refresh_with(false, true, start_gen, &[], |_, _| {
+        list_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![make_profile(
+            "ag-1",
+            "antigravity",
+            true,
+            false,
+            0,
+            "isolated",
+        )])
+    });
+    assert!(res1.is_some());
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Concurrent hot-added auth refresh: Thread A starts slow refresh returning unproxied `ag-hot`;
+    //    Thread B arrives while Thread A is in flight and waits until Thread A lands the fresh profile
+    //    without triggering a duplicate host RPC.
+    let (started_tx, started_rx) = mpsc::channel();
+    let (b_ready_tx, b_ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let rt_a = Arc::clone(&rt);
+    let calls_a = Arc::clone(&list_calls);
+    let missing_a = vec!["ag-hot".to_string()];
+    let handle_a = std::thread::spawn(move || {
+        rt_a.run_single_flight_isolation_refresh_with(
+            false,
+            true,
+            start_gen,
+            &missing_a,
+            |_, _| {
+                calls_a.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                Ok(vec![
+                    make_profile("ag-1", "antigravity", true, false, 0, "isolated"),
+                    make_profile("ag-hot", "antigravity", false, false, 0, "missing_proxy"),
+                ])
+            },
+        )
+    });
+
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("thread A started");
+
+    let rt_b = Arc::clone(&rt);
+    let calls_b = Arc::clone(&list_calls);
+    let missing_b = vec!["ag-hot".to_string()];
+    let handle_b = std::thread::spawn(move || {
+        let _ = b_ready_tx.send(());
+        let waiter_res = rt_b.run_single_flight_isolation_refresh_with(
+            false,
+            true,
+            start_gen,
+            &missing_b,
+            |_, _| {
+                calls_b.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        );
+        // Right after waiting returns, Thread B MUST see unproxied `ag-hot` and block it!
+        let cfg = rt_b.config_snapshot();
+        let req = crate::abi::RequestInterceptRequest {
+            request_id: "r-hot-b".to_string(),
+            to_format: "antigravity".to_string(),
+            headers: None,
+            metadata: Some(
+                json!({ "selected_auth_id": "ag-hot" })
+                    .as_object()
+                    .expect("obj")
+                    .clone(),
+            ),
+        };
+        (
+            waiter_res.is_none(),
+            rt_b.with_advisor(|a| a.check_outbound_proxy_guard(&req, &cfg)),
+        )
+    });
+
+    b_ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("thread B ready");
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = release_tx.send(());
+
+    assert!(handle_a.join().expect("thread A join").is_some());
+    let (waiter_did_not_refetch, guard_resp) = handle_b.join().expect("thread B join");
+    assert!(waiter_did_not_refetch);
+    let (resp, _) = guard_resp.expect("hot-added unproxied auth must be blocked immediately");
+    assert!(resp.terminate);
+    assert_eq!(resp.terminate_scope, "credential");
+    assert_eq!(resp.status_code, 503);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+
+    // 3. Another unknown auth arriving within 2s is rate-limited by the global 2s gap.
+    let (needs_2, wait_2, gen_2, missing_2) =
+        rt.with_advisor(|a| a.plan_isolation_refresh_for_auth_id(Some("ag-hot-2"), Instant::now()));
+    assert!(needs_2 && wait_2);
+    let res3 =
+        rt.run_single_flight_isolation_refresh_with(false, wait_2, gen_2, &missing_2, |_, _| {
+            list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        });
+    assert!(res3.is_none());
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+
+    // 4. Full refresh (`checked_missing_ids` empty) is NEVER blocked by the 2s unknown-auth gap.
+    let res_full =
+        rt.run_single_flight_isolation_refresh_with(true, true, gen_2, &[], |_, _| {
+            list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![make_profile(
+                "ag-1",
+                "antigravity",
+                true,
+                false,
+                0,
+                "isolated",
+            )])
+        });
+    assert!(res_full.is_some());
+    assert_eq!(list_calls.load(Ordering::SeqCst), 3);
+
+    // 5. METHOD_PLUGIN_RECONFIGURE clears the 2s unknown-auth gap immediately.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_RECONFIGURE,
+        &serde_json::to_vec(&reg).expect("encode"),
+    );
+    let gen_after_reconf = rt.with_advisor(|a| a.isolation_cache_generation());
+    let res_after_reconf = rt.run_single_flight_isolation_refresh_with(
+        false,
+        true,
+        gen_after_reconf,
+        &["ag-post-reconf".to_string()],
+        |_, _| {
+            list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![make_profile(
+                "ag-1",
+                "antigravity",
+                true,
+                false,
+                0,
+                "isolated",
+            )])
+        },
+    );
+    assert!(res_after_reconf.is_some());
+    assert_eq!(list_calls.load(Ordering::SeqCst), 4);
+
+    // 6. Failed refresh actually invokes fetcher and does NOT negative-cache `checked_missing_ids`.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_RECONFIGURE,
+        &serde_json::to_vec(&reg).expect("encode"),
+    );
+    let gen_before_fail = rt.with_advisor(|a| a.isolation_cache_generation());
+    let fail_calls = AtomicUsize::new(0);
+    let res_fail = rt.run_single_flight_isolation_refresh_with(
+        false,
+        true,
+        gen_before_fail,
+        &["ag-fail-probe".to_string()],
+        |_, _| {
+            fail_calls.fetch_add(1, Ordering::SeqCst);
+            Err("transient host error".to_string())
+        },
+    );
+    assert!(res_fail.is_none());
+    assert_eq!(fail_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !rt.with_advisor(|a| a.has_unknown_auth_negative_entry_for_test("ag-fail-probe"))
+    );
+}
