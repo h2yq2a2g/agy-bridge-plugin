@@ -30,8 +30,8 @@ use crate::abi::{
 };
 use crate::advisor::{
     AdvisorState, AuthIsolationProfile, CachedAuthFileMeta, build_profile_map,
-    fetch_live_isolation_profiles_incremental, has_multiple_antigravity_candidates,
-    is_antigravity_provider,
+    fetch_live_isolation_profiles_incremental, has_any_antigravity_candidate,
+    has_multiple_antigravity_candidates, is_antigravity_provider,
 };
 use crate::catalog::ThinkingCatalogCache;
 use crate::config::{
@@ -378,12 +378,20 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 "normalize_gemini_web_search": parsed.normalize_gemini_web_search,
                 "prefer_isolated_proxy_auths": parsed.prefer_isolated_proxy_auths,
                 "block_unproxied_antigravity_auths": parsed.block_unproxied_antigravity_auths,
+                "sticky_session_scheduler": parsed.sticky_session_scheduler,
+                "sticky_session_ttl_sec": parsed.sticky_session_ttl_sec,
+                "sticky_session_subagents": parsed.sticky_session_subagents,
+                "sticky_max_failover_hops": parsed.sticky_max_failover_hops,
             });
+            let registration = build_registration(lifecycle.schema_version, &parsed);
 
+            rt.with_advisor(|advisor| {
+                advisor.sync_sticky_config(&parsed);
+                advisor.invalidate_isolation_cache();
+            });
             rt.set_config(parsed);
             rt.negotiated_schema
                 .store(effective_schema, Ordering::Release);
-            rt.with_advisor(AdvisorState::invalidate_isolation_cache);
             rt.thinking_catalog().invalidate();
 
             host_log(
@@ -394,7 +402,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 ),
                 Some(log_fields),
             );
-            ok_envelope_bytes(build_registration(lifecycle.schema_version))
+            ok_envelope_bytes(registration)
         }
 
         METHOD_PLUGIN_QUIESCE => EMPTY_OK_ENVELOPE.to_vec(),
@@ -511,6 +519,20 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Err(err) => return err,
             };
             let cfg = rt.config_snapshot();
+            if cfg.sticky_session_scheduler {
+                let needs_isolation = cfg.prefer_isolated_proxy_auths
+                    || cfg.block_unproxied_antigravity_auths
+                    || cfg.block_shared_proxy_antigravity_auths;
+                if needs_isolation && has_any_antigravity_candidate(&req) {
+                    rt.refresh_isolation_cache_if_stale();
+                }
+                let (resp, maybe_warn) =
+                    rt.with_advisor(|advisor| advisor.pick_sticky_session(&req, &cfg));
+                if let Some(warn_msg) = maybe_warn {
+                    host_log("warn", &warn_msg, None);
+                }
+                return ok_envelope_bytes(resp);
+            }
             if cfg.prefer_isolated_proxy_auths && has_multiple_antigravity_candidates(&req) {
                 rt.refresh_isolation_cache_if_stale();
             }

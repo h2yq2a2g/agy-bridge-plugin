@@ -1,20 +1,27 @@
 # Recommended CLIProxyAPI (v8.1.29+) configuration for agy-bridge + agy-bridge-plugin.
 # Merge these sections into your CPA config.yaml.
 
-# 1. Native v8 session pinning
-#    Set session-affinity-subagents: false when running many parallel subagents/streams so child tasks spread across accounts.
+# 1. Routing & retry setup
+#    Option A (Recommended for large account pools / 100s of Antigravity accounts):
+#      Set `routing.session-affinity: false` + `max-retry-credentials: 0` (unlimited) here,
+#      and enable `sticky_session_scheduler: true` in `agy-bridge-plugin` below so sessions stay
+#      sticky while failing over indefinitely (Acc #1 -> #2 -> #3 -> ... -> #N) instead of stopping
+#      at CPA's hardcoded 1-failover Antigravity cap.
+#    Option B (Small pool using native CPA session affinity):
+#      Set `routing.session-affinity: true` + `session-affinity-rebind-on: "quota"` here,
+#      and keep `sticky_session_scheduler: false` in the plugin (SessionBindingAdvisor mode).
 routing:
-  strategy: round-robin
-  session-affinity: true
+  strategy: weighted-round-robin
+  session-affinity: false
   session-affinity-ttl: "90m"
   session-affinity-subagents: false
-  session-affinity-rebind-on: "quota"
   cooldown:
     disable-cooling: false
     save-cooldown-status: true
   retry:
     request-retry: 3
-    max-retry-credentials: 3
+    # 0 = unlimited credentials per retry round (important for large fleets; or set 15-20 for a latency cap)
+    max-retry-credentials: 0
     max-retry-interval: 30
 
 # 2. Native Antigravity Hub client parity & fleet safety (200-500+ accounts)
@@ -59,18 +66,31 @@ plugins:
       # Promote dedicated Gemini /v1beta/models Google Search requests to native Antigravity requestType=web_search.
       normalize_gemini_web_search: true
 
-      # Soft per-auth concurrency ceiling used by SessionBindingAdvisor (CPA v8.1.29+ Schema v14+).
+      # Soft per-auth concurrency ceiling used when assigning new sessions or failing over.
       max_in_flight_per_auth: 2
 
       # Spread newly created sessions across distinct credentials within this window (seconds).
       session_spread_window_sec: 120
 
-      # Prefer credentials that have their own non-shared proxy_url route.
+      # Prefer Antigravity credentials that have their own non-shared proxy_url route.
       prefer_isolated_proxy_auths: true
 
       # Fail-closed outbound guard: reject Antigravity credentials with missing/invalid proxy_url
-      # in request.intercept_after (TerminateScope=credential) before CPA can fail open to bare host IP.
+      # before CPA can fail open to bare host IP.
       block_unproxied_antigravity_auths: true
 
       # Optional stricter guard: also reject Antigravity credentials sharing a proxy route with another auth.
       block_shared_proxy_antigravity_auths: false
+
+      # Full plugin-managed sticky session scheduler (capabilities.scheduler) with unlimited failover.
+      # Set true + CPA `routing.session-affinity: false` + `max-retry-credentials: 0` for large fleets.
+      sticky_session_scheduler: true
+
+      # Sliding idle TTL (seconds) for sticky session bindings (default 5400 = 90m).
+      sticky_session_ttl_sec: 5400
+
+      # false = spread subagents (X-Parent-Session-Id) across separate accounts; true = pin to parent account.
+      sticky_session_subagents: false
+
+      # Max cross-account failovers per sticky session before returning HTTP 429 (0 = unlimited).
+      sticky_max_failover_hops: 0

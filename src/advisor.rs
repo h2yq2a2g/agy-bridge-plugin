@@ -14,19 +14,22 @@ use crate::abi::{
     HeaderMap, HostAuthFileEntry, HostAuthGetRequest, HostAuthGetResponse, HostAuthListResponse,
     METHOD_HOST_AUTH_GET, METHOD_HOST_AUTH_LIST, RequestCompletion, RequestInterceptRequest,
     RequestInterceptResponse, SchedulerAuthCandidate, SchedulerPickRequest, SchedulerPickResponse,
-    SessionBindingOutcomeEvent, UsageRecord, host_call_json, host_log,
+    SessionBindingOutcomeEvent, UsageRecord, header_first, host_call_json, host_log,
 };
 use crate::config::PluginConfig;
 
 const ACTIVE_REQUEST_TTL: Duration = Duration::from_secs(30 * 60);
 const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const CORRELATION_TTL: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_STICKY_SESSION_TTL: Duration = Duration::from_secs(5_400);
 const ISOLATION_CACHE_TTL: Duration = Duration::from_secs(180);
 const ISOLATION_ERROR_BACKOFF: Duration = Duration::from_secs(15);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 const PRUNE_SIZE_THRESHOLD: usize = 256;
 const MAX_ACTIVE_REQUESTS: usize = 16_384;
 const MAX_CORRELATION_ENTRIES: usize = 16_384;
+const MAX_STICKY_SESSIONS: usize = 16_384;
+const MAX_SESSION_ID_BYTES: usize = 512;
 const MAX_RECENT_FAILURES: usize = 64;
 const MAX_AUTH_STATS: usize = 2_048;
 const AUTH_STATS_IDLE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -61,6 +64,20 @@ enum BindingOutcomeKind {
 struct PendingOutcome {
     kind: BindingOutcomeKind,
     created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct StickyProviderBinding {
+    provider: String,
+    auth_id: String,
+    last_used_at: Instant,
+    failover_hops: usize,
+}
+
+#[derive(Debug, Clone)]
+struct StickySessionEntry {
+    bindings: Vec<StickyProviderBinding>,
+    last_used_at: Instant,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -194,6 +211,8 @@ pub struct AdvisorState {
     active_requests: HashMap<String, ActiveRequest>,
     selection_to_auth: HashMap<String, SelectionAuthMapping>,
     pending_outcomes: HashMap<String, Vec<PendingOutcome>>,
+    sticky_sessions: HashMap<String, StickySessionEntry>,
+    sticky_ttl: Duration,
     pub auth_stats: HashMap<String, AuthRuntimeStats>,
     isolation_cache: IsolationCache,
     last_pruned_at: Option<Instant>,
@@ -210,6 +229,10 @@ pub struct AdvisorState {
     pub total_outcomes_unbound: u64,
     pub total_credentials_blocked: u64,
     pub total_web_search_normalized: u64,
+    pub total_sticky_bindings_created: u64,
+    pub total_sticky_hits: u64,
+    pub total_sticky_failovers: u64,
+    pub total_sticky_failover_rejects: u64,
 }
 
 impl Default for AdvisorState {
@@ -218,6 +241,8 @@ impl Default for AdvisorState {
             active_requests: HashMap::new(),
             selection_to_auth: HashMap::new(),
             pending_outcomes: HashMap::new(),
+            sticky_sessions: HashMap::new(),
+            sticky_ttl: DEFAULT_STICKY_SESSION_TTL,
             auth_stats: HashMap::new(),
             isolation_cache: IsolationCache::default(),
             last_pruned_at: None,
@@ -234,6 +259,10 @@ impl Default for AdvisorState {
             total_outcomes_unbound: 0,
             total_credentials_blocked: 0,
             total_web_search_normalized: 0,
+            total_sticky_bindings_created: 0,
+            total_sticky_hits: 0,
+            total_sticky_failovers: 0,
+            total_sticky_failover_rejects: 0,
         }
     }
 }
@@ -243,6 +272,20 @@ impl AdvisorState {
         let next_gen = self.isolation_cache.generation.wrapping_add(1);
         *self = Self::default();
         self.isolation_cache.generation = next_gen;
+    }
+
+    pub fn sync_sticky_config(&mut self, cfg: &PluginConfig) {
+        self.sticky_ttl = Duration::from_secs(cfg.sticky_session_ttl_sec.max(60));
+        if !cfg.sticky_session_scheduler {
+            self.sticky_sessions.clear();
+        }
+    }
+
+    pub fn active_sticky_session_count(&self, now: Instant) -> usize {
+        self.sticky_sessions
+            .values()
+            .filter(|entry| now.saturating_duration_since(entry.last_used_at) < self.sticky_ttl)
+            .count()
     }
 
     /// Outbound fail-closed proxy guard executed inside `request.intercept_after` before CPA dials Google.
@@ -636,7 +679,7 @@ impl AdvisorState {
         let top_count = top_candidates.len();
         let best = top_candidates
             .into_iter()
-            .map(|c| (self.score_candidate(c.id.as_str(), cfg, now), c))
+            .map(|c| (self.score_candidate(c.id.as_str(), c.provider.as_str(), cfg, now), c))
             .max_by(|(score_a, a), (score_b, b)| {
                 score_a
                     .cmp(score_b)
@@ -650,6 +693,7 @@ impl AdvisorState {
 
         let mut warning = None;
         if cfg.prefer_isolated_proxy_auths
+            && is_antigravity_provider(&chosen.provider)
             && chosen_tier < TIER_UNKNOWN_UNCACHED
             && self
                 .last_no_isolated_warn
@@ -675,15 +719,527 @@ impl AdvisorState {
             SchedulerPickResponse {
                 auth_id: chosen.id.clone(),
                 handled: true,
+                ..SchedulerPickResponse::default()
             },
             warning,
         )
     }
 
+    /// Implements full plugin-managed sticky session affinity (`capabilities.scheduler`) with
+    /// unlimited (or configurable) cross-account failover across healthy candidates.
+    ///
+    /// - Preserves sticky `session_id -> auth_id` per provider family while the bound account is healthy.
+    /// - When the bound account fails or enters cooldown (removed from `req.candidates` by CPA),
+    ///   immediately rebinds to the best remaining healthy candidate (Acc #1 -> #2 -> #3 -> ... -> #N).
+    /// - Respects `pinned_auth_id`, read-only `_count_tokens_operation`, `sticky_session_subagents`,
+    ///   isolated-proxy tiering, fail-closed proxy exclusion, in-flight cap, and recent failure penalties.
+    pub fn pick_sticky_session(
+        &mut self,
+        req: &SchedulerPickRequest,
+        cfg: &PluginConfig,
+    ) -> (SchedulerPickResponse, Option<String>) {
+        self.total_advice_calls = self.total_advice_calls.saturating_add(1);
+        let ttl = Duration::from_secs(cfg.sticky_session_ttl_sec.max(60));
+        self.sticky_ttl = ttl;
+
+        let candidates = match req.candidates.as_ref() {
+            Some(list) if !list.is_empty() => list,
+            _ => return (SchedulerPickResponse::default(), None),
+        };
+
+        let non_empty: Vec<&SchedulerAuthCandidate> = candidates
+            .iter()
+            .filter(|c| !c.id.trim().is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return (SchedulerPickResponse::default(), None);
+        }
+
+        if non_empty.len() > self.max_seen_candidates {
+            self.max_seen_candidates = non_empty.len();
+        }
+
+        let now = Instant::now();
+        self.prune_stale(now);
+
+        let metadata = req.options.as_ref().and_then(|o| o.metadata.as_ref());
+
+        // Respect explicit caller-pinned credential without mutating sticky session state.
+        if let Some(pinned_id) = extract_pinned_auth_id(metadata) {
+            if let Some(cand) = non_empty.iter().copied().find(|c| c.id == pinned_id) {
+                if self.is_positively_proxy_blocked(cand, cfg) {
+                    return (SchedulerPickResponse::default(), None);
+                }
+                self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+                return (
+                    SchedulerPickResponse {
+                        auth_id: cand.id.clone(),
+                        handled: true,
+                        ..SchedulerPickResponse::default()
+                    },
+                    None,
+                );
+            }
+            return (SchedulerPickResponse::default(), None);
+        }
+
+        // Preserve host priority tiers (CPA already filters unless scheduler_across_priorities).
+        let highest_priority = non_empty.iter().map(|c| c.priority).max().unwrap_or(0);
+        let top_candidates: Vec<&SchedulerAuthCandidate> = non_empty
+            .into_iter()
+            .filter(|c| c.priority == highest_priority)
+            .collect();
+
+        // Filter out Antigravity credentials positively known to violate the outbound proxy guard.
+        let mut eligible: Vec<&SchedulerAuthCandidate> = Vec::with_capacity(top_candidates.len());
+        let mut blocked_ids: Vec<String> = Vec::new();
+        for cand in &top_candidates {
+            if self.is_positively_proxy_blocked(cand, cfg) {
+                blocked_ids.push(cand.id.clone());
+            } else {
+                eligible.push(*cand);
+            }
+        }
+        if eligible.is_empty() {
+            self.total_credentials_blocked = self.total_credentials_blocked.saturating_add(1);
+            let warn = if self
+                .last_blocked_warn
+                .is_none_or(|ts| now.saturating_duration_since(ts) >= WARN_RATE_LIMIT)
+            {
+                self.last_blocked_warn = Some(now);
+                Some(format!(
+                    "agy-bridge-plugin: sticky scheduler excluded all {} top-priority Antigravity credential(s) due to proxy isolation guard",
+                    blocked_ids.len()
+                ))
+            } else {
+                None
+            };
+            return (
+                SchedulerPickResponse {
+                    handled: false,
+                    exclude_candidates: blocked_ids,
+                    ..SchedulerPickResponse::default()
+                },
+                warn,
+            );
+        }
+
+        let eligible_providers: HashSet<String> = eligible
+            .iter()
+            .map(|c| canonical_provider(&c.provider))
+            .collect();
+        let is_count_tokens = is_count_tokens_operation(metadata);
+        let (primary_sid, parent_sid) = extract_sticky_session_ids(req);
+
+        // Read-only path for countTokens: honor an existing healthy sticky binding if present,
+        // otherwise pick the best scored candidate without creating or mutating any binding.
+        if is_count_tokens {
+            if let Some(ref sid) = primary_sid
+                && let Some(bound_id) =
+                    self.peek_healthy_sticky_auth(sid, &eligible_providers, &eligible, now, ttl)
+            {
+                self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+                return (
+                    SchedulerPickResponse {
+                        auth_id: bound_id,
+                        handled: true,
+                        ..SchedulerPickResponse::default()
+                    },
+                    None,
+                );
+            }
+            if eligible.iter().any(|c| is_antigravity_provider(&c.provider)) {
+                let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
+                if let Some(chosen) = chosen {
+                    self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+                    return (
+                        SchedulerPickResponse {
+                            auth_id: chosen.id.clone(),
+                            handled: true,
+                            ..SchedulerPickResponse::default()
+                        },
+                        warning,
+                    );
+                }
+            }
+            return (SchedulerPickResponse::default(), None);
+        }
+
+        // Resolve effective session key (falling back to parent session only when subagent
+        // pinning is enabled and no explicit primary session ID was supplied).
+        let effective_sid = match primary_sid {
+            Some(sid) => Some(sid),
+            None if cfg.sticky_session_subagents => parent_sid.clone(),
+            None => None,
+        };
+
+        let Some(sid) = effective_sid else {
+            // Stateless request without a session ID: still apply isolation/load scoring for
+            // Antigravity pools, otherwise delegate to CPA's native routing.strategy.
+            let has_ag = eligible.iter().any(|c| is_antigravity_provider(&c.provider));
+            if !has_ag || (eligible.len() < 2 && blocked_ids.is_empty()) {
+                return (SchedulerPickResponse::default(), None);
+            }
+            let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
+            let Some(chosen) = chosen else {
+                return (SchedulerPickResponse::default(), None);
+            };
+            self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+            return (
+                SchedulerPickResponse {
+                    auth_id: chosen.id.clone(),
+                    handled: true,
+                    ..SchedulerPickResponse::default()
+                },
+                warning,
+            );
+        };
+
+        // 1. Check existing non-expired binding for this session within the eligible providers.
+        let existing_match = self.lookup_live_binding_state(&sid, &eligible_providers, now, ttl);
+        if let Some((bound_auth_id, failover_hops)) = existing_match {
+            if let Some(hit) = eligible.iter().copied().find(|c| c.id == bound_auth_id) {
+                self.touch_sticky_binding(&sid, &hit.id, &canonical_provider(&hit.provider), now);
+                self.total_sticky_hits = self.total_sticky_hits.saturating_add(1);
+                self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+                if let Some(stats) = self.auth_stats.get_mut(&hit.id) {
+                    stats.touch(now);
+                }
+                return (
+                    SchedulerPickResponse {
+                        auth_id: hit.id.clone(),
+                        handled: true,
+                        ..SchedulerPickResponse::default()
+                    },
+                    None,
+                );
+            }
+
+            // Bound account is unavailable (failed / cooldown / already tried / proxy-blocked).
+            if cfg.sticky_max_failover_hops > 0 && failover_hops >= cfg.sticky_max_failover_hops {
+                self.total_sticky_failover_rejects =
+                    self.total_sticky_failover_rejects.saturating_add(1);
+                self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+                return (
+                    SchedulerPickResponse {
+                        handled: true,
+                        reject: true,
+                        reject_code: "session_failover_limit_reached".to_string(),
+                        reject_reason: format!(
+                            "sticky session reached sticky_max_failover_hops ({})",
+                            cfg.sticky_max_failover_hops
+                        ),
+                        reject_http_status: 429,
+                        ..SchedulerPickResponse::default()
+                    },
+                    None,
+                );
+            }
+
+            // Rebind seamlessly to the next best healthy candidate (Acc #1 -> #2 -> #3 -> ... -> #N).
+            let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
+            let Some(chosen) = chosen else {
+                return (SchedulerPickResponse::default(), None);
+            };
+            let chosen_id = chosen.id.clone();
+            let chosen_provider = canonical_provider(&chosen.provider);
+            let next_hops = failover_hops.saturating_add(1);
+            self.upsert_sticky_binding(
+                &sid,
+                &eligible_providers,
+                &chosen_provider,
+                &chosen_id,
+                next_hops,
+                now,
+            );
+            self.total_sticky_failovers = self.total_sticky_failovers.saturating_add(1);
+            self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+            let stats = self.auth_stats.entry(chosen_id.clone()).or_default();
+            stats.last_bound_at = Some(now);
+            stats.bindings_applied = stats.bindings_applied.saturating_add(1);
+            stats.touch(now);
+
+            return (
+                SchedulerPickResponse {
+                    auth_id: chosen_id,
+                    handled: true,
+                    ..SchedulerPickResponse::default()
+                },
+                warning,
+            );
+        }
+
+        // 2. New session binding: optionally inherit parent session's healthy binding for subagents.
+        if cfg.sticky_session_subagents
+            && let Some(ref psid) = parent_sid
+            && psid != &sid
+            && let Some((parent_auth_id, parent_provider)) =
+                self.peek_healthy_sticky_binding(psid, &eligible_providers, &eligible, now, ttl)
+        {
+            self.touch_sticky_binding(psid, &parent_auth_id, &parent_provider, now);
+            self.upsert_sticky_binding(
+                &sid,
+                &eligible_providers,
+                &parent_provider,
+                &parent_auth_id,
+                0,
+                now,
+            );
+            self.total_sticky_bindings_created =
+                self.total_sticky_bindings_created.saturating_add(1);
+            self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+            let stats = self.auth_stats.entry(parent_auth_id.clone()).or_default();
+            stats.bindings_applied = stats.bindings_applied.saturating_add(1);
+            stats.touch(now);
+            return (
+                SchedulerPickResponse {
+                    auth_id: parent_auth_id,
+                    handled: true,
+                    ..SchedulerPickResponse::default()
+                },
+                None,
+            );
+        }
+
+        // 3. Brand-new session: score candidates and pin to the best healthy credential.
+        let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
+        let Some(chosen) = chosen else {
+            return (SchedulerPickResponse::default(), None);
+        };
+        let chosen_id = chosen.id.clone();
+        let chosen_provider = canonical_provider(&chosen.provider);
+        self.upsert_sticky_binding(
+            &sid,
+            &eligible_providers,
+            &chosen_provider,
+            &chosen_id,
+            0,
+            now,
+        );
+        self.total_sticky_bindings_created = self.total_sticky_bindings_created.saturating_add(1);
+        self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+        let stats = self.auth_stats.entry(chosen_id.clone()).or_default();
+        stats.last_bound_at = Some(now);
+        stats.bindings_applied = stats.bindings_applied.saturating_add(1);
+        stats.touch(now);
+
+        (
+            SchedulerPickResponse {
+                auth_id: chosen_id,
+                handled: true,
+                ..SchedulerPickResponse::default()
+            },
+            warning,
+        )
+    }
+
+    fn select_best_scored<'a>(
+        &mut self,
+        candidates: &[&'a SchedulerAuthCandidate],
+        cfg: &PluginConfig,
+        now: Instant,
+    ) -> (Option<&'a SchedulerAuthCandidate>, u8, Option<String>) {
+        let seed = self.tie_break_seed;
+        let cand_count = candidates.len();
+        let best = candidates
+            .iter()
+            .copied()
+            .map(|c| {
+                (
+                    self.score_candidate(c.id.as_str(), c.provider.as_str(), cfg, now),
+                    c,
+                )
+            })
+            .max_by(|(score_a, a), (score_b, b)| {
+                score_a
+                    .cmp(score_b)
+                    .then_with(|| tie_break_hash(seed, &a.id).cmp(&tie_break_hash(seed, &b.id)))
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+
+        let Some(((chosen_tier, _), chosen)) = best else {
+            return (None, 0, None);
+        };
+
+        let mut warning = None;
+        if cfg.prefer_isolated_proxy_auths
+            && is_antigravity_provider(&chosen.provider)
+            && chosen_tier < TIER_UNKNOWN_UNCACHED
+            && self
+                .last_no_isolated_warn
+                .is_none_or(|ts| now.saturating_duration_since(ts) >= WARN_RATE_LIMIT)
+        {
+            self.last_no_isolated_warn = Some(now);
+            warning = Some(format!(
+                "agy-bridge-plugin: 0/{cand_count} top-priority antigravity candidates have a dedicated isolated proxy_url; selected {} (tier={chosen_tier})",
+                chosen.id
+            ));
+        }
+
+        (Some(chosen), chosen_tier, warning)
+    }
+
+    fn is_positively_proxy_blocked(
+        &self,
+        candidate: &SchedulerAuthCandidate,
+        cfg: &PluginConfig,
+    ) -> bool {
+        if !cfg.block_unproxied_antigravity_auths && !cfg.block_shared_proxy_antigravity_auths {
+            return false;
+        }
+        if !is_antigravity_provider(&candidate.provider) {
+            return false;
+        }
+        let Some(profile) = self.isolation_cache.profiles_by_id.get(candidate.id.as_str()) else {
+            return false;
+        };
+        if !is_antigravity_provider(&profile.provider)
+            || matches!(
+                profile.isolation_status.as_str(),
+                "read_error" | "uninspected"
+            )
+        {
+            return false;
+        }
+        (cfg.block_unproxied_antigravity_auths && (profile.proxy_invalid || !profile.has_proxy))
+            || (cfg.block_shared_proxy_antigravity_auths && profile.proxy_shared_count > 0)
+    }
+
+    fn lookup_live_binding_state(
+        &mut self,
+        sid: &str,
+        eligible_providers: &HashSet<String>,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<(String, usize)> {
+        let entry = self.sticky_sessions.get_mut(sid)?;
+        entry
+            .bindings
+            .retain(|b| now.saturating_duration_since(b.last_used_at) < ttl);
+        if entry.bindings.is_empty() {
+            self.sticky_sessions.remove(sid);
+            return None;
+        }
+        entry
+            .bindings
+            .iter()
+            .filter(|b| eligible_providers.contains(&b.provider))
+            .max_by_key(|b| b.last_used_at)
+            .map(|b| (b.auth_id.clone(), b.failover_hops))
+    }
+
+    fn peek_healthy_sticky_auth(
+        &self,
+        sid: &str,
+        eligible_providers: &HashSet<String>,
+        eligible: &[&SchedulerAuthCandidate],
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<String> {
+        self.peek_healthy_sticky_binding(sid, eligible_providers, eligible, now, ttl)
+            .map(|(auth_id, _)| auth_id)
+    }
+
+    fn peek_healthy_sticky_binding(
+        &self,
+        sid: &str,
+        eligible_providers: &HashSet<String>,
+        eligible: &[&SchedulerAuthCandidate],
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<(String, String)> {
+        let entry = self.sticky_sessions.get(sid)?;
+        let binding = entry
+            .bindings
+            .iter()
+            .filter(|b| {
+                now.saturating_duration_since(b.last_used_at) < ttl
+                    && eligible_providers.contains(&b.provider)
+            })
+            .max_by_key(|b| b.last_used_at)?;
+        let matched = eligible.iter().copied().find(|c| c.id == binding.auth_id)?;
+        Some((matched.id.clone(), canonical_provider(&matched.provider)))
+    }
+
+    fn touch_sticky_binding(&mut self, sid: &str, auth_id: &str, provider: &str, now: Instant) {
+        if let Some(entry) = self.sticky_sessions.get_mut(sid) {
+            entry.last_used_at = now;
+            if let Some(binding) = entry
+                .bindings
+                .iter_mut()
+                .find(|b| b.auth_id == auth_id && b.provider == provider)
+            {
+                binding.last_used_at = now;
+            }
+        }
+    }
+
+    fn upsert_sticky_binding(
+        &mut self,
+        sid: &str,
+        eligible_providers: &HashSet<String>,
+        provider: &str,
+        auth_id: &str,
+        failover_hops: usize,
+        now: Instant,
+    ) {
+        if !self.sticky_sessions.contains_key(sid)
+            && self.sticky_sessions.len() >= MAX_STICKY_SESSIONS
+        {
+            evict_oldest_entries(
+                &mut self.sticky_sessions,
+                MAX_STICKY_SESSIONS,
+                |v| Some(v.last_used_at),
+                |_| {},
+            );
+        }
+        let entry = self
+            .sticky_sessions
+            .entry(sid.to_string())
+            .or_insert_with(|| StickySessionEntry {
+                bindings: Vec::with_capacity(2),
+                last_used_at: now,
+            });
+        entry.last_used_at = now;
+        // Replace any prior binding within the eligible provider group so mixed-route
+        // failovers never leave duplicate stale bindings for the same route group.
+        entry
+            .bindings
+            .retain(|b| !eligible_providers.contains(&b.provider) && b.provider != provider);
+        entry.bindings.push(StickyProviderBinding {
+            provider: provider.to_string(),
+            auth_id: auth_id.to_string(),
+            last_used_at: now,
+            failover_hops,
+        });
+    }
+
+    #[cfg(test)]
+    pub fn expire_sticky_session_for_test(&mut self, session_id: &str) {
+        let expired_ts = Instant::now()
+            .checked_sub(self.sticky_ttl + Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+        if let Some(entry) = self.sticky_sessions.get_mut(session_id) {
+            entry.last_used_at = expired_ts;
+            for b in &mut entry.bindings {
+                b.last_used_at = expired_ts;
+            }
+        }
+        self.last_pruned_at = None;
+        self.prune_stale(Instant::now());
+    }
+
     /// Scores a candidate using strict lexical `(isolation_tier, intra_tier_score)`.
-    /// Under `prefer_isolated_proxy_auths`, a dedicated isolated proxy credential (tier 3)
-    /// NEVER loses to a shared-proxy (tier 1) or missing/invalid-proxy (tier 0) credential.
-    fn score_candidate(&self, auth_id: &str, cfg: &PluginConfig, now: Instant) -> (u8, i64) {
+    /// Under `prefer_isolated_proxy_auths`, a dedicated isolated proxy Antigravity credential
+    /// (tier 3) NEVER loses to a shared-proxy (tier 1) or missing/invalid-proxy (tier 0) credential.
+    /// Non-Antigravity credentials stay neutral (tier 3) so mixed routes are never distorted.
+    fn score_candidate(
+        &self,
+        auth_id: &str,
+        provider: &str,
+        cfg: &PluginConfig,
+        now: Instant,
+    ) -> (u8, i64) {
         let mut score: i64 = 0;
 
         let (in_flight, recent_failures, secs_since_bind) =
@@ -723,24 +1279,28 @@ impl AdvisorState {
             score = score.saturating_add(1_500);
         }
 
-        // 4. Lexical isolation tier.
+        // 4. Lexical isolation tier (applied to Antigravity credentials; non-Antigravity stays neutral).
         let tier = if cfg.prefer_isolated_proxy_auths {
-            match self.isolation_cache.profiles_by_id.get(auth_id) {
-                Some(profile) => {
-                    if matches!(
-                        profile.isolation_status.as_str(),
-                        "read_error" | "uninspected"
-                    ) {
-                        TIER_UNKNOWN_UNCACHED
-                    } else if profile.has_proxy && profile.proxy_shared_count == 0 {
-                        TIER_ISOLATED_PROXY
-                    } else if profile.has_proxy {
-                        TIER_SHARED_PROXY
-                    } else {
-                        TIER_MISSING_OR_INVALID_PROXY
+            if !is_antigravity_provider(provider) {
+                TIER_ISOLATED_PROXY
+            } else {
+                match self.isolation_cache.profiles_by_id.get(auth_id) {
+                    Some(profile) => {
+                        if matches!(
+                            profile.isolation_status.as_str(),
+                            "read_error" | "uninspected"
+                        ) {
+                            TIER_UNKNOWN_UNCACHED
+                        } else if profile.has_proxy && profile.proxy_shared_count == 0 {
+                            TIER_ISOLATED_PROXY
+                        } else if profile.has_proxy {
+                            TIER_SHARED_PROXY
+                        } else {
+                            TIER_MISSING_OR_INVALID_PROXY
+                        }
                     }
+                    None => TIER_UNKNOWN_UNCACHED,
                 }
-                None => TIER_UNKNOWN_UNCACHED,
             }
         } else {
             0
@@ -765,7 +1325,8 @@ impl AdvisorState {
             .active_requests
             .len()
             .max(self.selection_to_auth.len())
-            .max(self.pending_outcomes.len());
+            .max(self.pending_outcomes.len())
+            .max(self.sticky_sessions.len());
         let stats_cap = self.auth_stats_cap();
         let stats_watermark = self
             .stats_prune_watermark
@@ -828,6 +1389,23 @@ impl AdvisorState {
             );
         }
 
+        let sticky_ttl = self.sticky_ttl;
+        self.sticky_sessions.retain(|_, entry| {
+            entry
+                .bindings
+                .retain(|b| now.saturating_duration_since(b.last_used_at) < sticky_ttl);
+            !entry.bindings.is_empty()
+                && now.saturating_duration_since(entry.last_used_at) < sticky_ttl
+        });
+        if self.sticky_sessions.len() > MAX_STICKY_SESSIONS {
+            evict_oldest_entries(
+                &mut self.sticky_sessions,
+                MAX_STICKY_SESSIONS,
+                |v| Some(v.last_used_at),
+                |_| {},
+            );
+        }
+
         if self.auth_stats.len() > stats_cap {
             self.prune_idle_auth_stats(now, stats_cap);
         }
@@ -836,7 +1414,8 @@ impl AdvisorState {
             .active_requests
             .len()
             .max(self.selection_to_auth.len())
-            .max(self.pending_outcomes.len());
+            .max(self.pending_outcomes.len())
+            .max(self.sticky_sessions.len());
         self.prune_watermark = after_max
             .saturating_add(PRUNE_SIZE_THRESHOLD)
             .min(MAX_ACTIVE_REQUESTS.saturating_add(1));
@@ -907,6 +1486,13 @@ pub fn is_antigravity_provider(provider: &str) -> bool {
     provider.trim().eq_ignore_ascii_case("antigravity")
 }
 
+pub fn has_any_antigravity_candidate(req: &SchedulerPickRequest) -> bool {
+    req.candidates.as_ref().is_some_and(|list| {
+        list.iter()
+            .any(|c| !c.id.trim().is_empty() && is_antigravity_provider(&c.provider))
+    })
+}
+
 pub fn has_multiple_antigravity_candidates(req: &SchedulerPickRequest) -> bool {
     req.candidates.as_ref().is_some_and(|list| {
         list.iter()
@@ -914,6 +1500,100 @@ pub fn has_multiple_antigravity_candidates(req: &SchedulerPickRequest) -> bool {
             .count()
             >= 2
     })
+}
+
+fn canonical_provider(provider: &str) -> String {
+    let trimmed = provider.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn bound_session_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_SESSION_ID_BYTES {
+        return Some(trimmed.to_string());
+    }
+    // Hash oversized identifiers to keep map keys bounded without dropping stickiness.
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for b in trimmed.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    Some(format!("sha_fnv:{h:016x}:{}", trimmed.len()))
+}
+
+fn extract_sticky_session_ids(req: &SchedulerPickRequest) -> (Option<String>, Option<String>) {
+    let headers = req.options.as_ref().and_then(|o| o.headers.as_ref());
+    let metadata = req.options.as_ref().and_then(|o| o.metadata.as_ref());
+
+    let mut primary = None;
+    for hdr in [
+        "x-claude-code-session-id",
+        "session-id",
+        "session_id",
+        "x-session-id",
+        "x-session-affinity",
+        "x-conversation-id",
+        "x-client-request-id",
+    ] {
+        if let Some(val) = header_first(headers, hdr).and_then(bound_session_id) {
+            primary = Some(val);
+            break;
+        }
+    }
+    if primary.is_none()
+        && let Some(map) = metadata
+    {
+        for key in [
+            "canonical_session_id",
+            "lcp_affinity_session_id",
+            "execution_session_id",
+            "derived_session_id",
+        ] {
+            if let Some(val) = map.get(key).and_then(Value::as_str).and_then(bound_session_id) {
+                primary = Some(val);
+                break;
+            }
+        }
+    }
+
+    let mut parent = header_first(headers, "x-parent-session-id").and_then(bound_session_id);
+    if parent.is_none()
+        && let Some(map) = metadata
+    {
+        parent = map
+            .get("parent_session_id")
+            .and_then(Value::as_str)
+            .and_then(bound_session_id);
+    }
+    if parent.is_some() && parent == primary {
+        parent = None;
+    }
+
+    (primary, parent)
+}
+
+fn extract_pinned_auth_id(metadata: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+    let map = metadata?;
+    let val = map.get("pinned_auth_id")?.as_str()?.trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn is_count_tokens_operation(metadata: Option<&serde_json::Map<String, Value>>) -> bool {
+    metadata
+        .and_then(|map| map.get("_count_tokens_operation"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn parse_binding_outcome_kind(raw: &str) -> Option<BindingOutcomeKind> {

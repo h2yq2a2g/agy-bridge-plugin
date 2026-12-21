@@ -49,6 +49,23 @@ pub struct PluginConfig {
     /// Optional stricter fail-closed guard: also reject Antigravity credentials sharing a
     /// proxy route with another active credential inside `request.intercept_after`.
     pub block_shared_proxy_antigravity_auths: bool,
+
+    /// Enable full plugin-managed sticky session affinity (`capabilities.scheduler`) with
+    /// unlimited cross-account failover across healthy candidates (bypassing CPA's hardcoded
+    /// 1-failover pin for Antigravity). Pair with `routing.session-affinity: false` and
+    /// `routing.retry.max-retry-credentials: 0` (or 15-20) in CLIProxyAPI's config.yaml.
+    pub sticky_session_scheduler: bool,
+
+    /// Sliding idle TTL (in seconds) for plugin-managed sticky session bindings (default 5400 = 90m).
+    pub sticky_session_ttl_sec: u64,
+
+    /// Whether subagent requests carrying `X-Parent-Session-Id` inherit their parent session's
+    /// sticky credential binding (false = spread subagents across separate accounts).
+    pub sticky_session_subagents: bool,
+
+    /// Maximum cross-account failover hops allowed per sticky session before returning HTTP 429.
+    /// `0` (default) means unlimited failover across all healthy accounts.
+    pub sticky_max_failover_hops: usize,
 }
 
 impl Default for PluginConfig {
@@ -63,6 +80,10 @@ impl Default for PluginConfig {
             prefer_isolated_proxy_auths: true,
             block_unproxied_antigravity_auths: true,
             block_shared_proxy_antigravity_auths: false,
+            sticky_session_scheduler: false,
+            sticky_session_ttl_sec: 5_400,
+            sticky_session_subagents: false,
+            sticky_max_failover_hops: 0,
         }
     }
 }
@@ -89,6 +110,11 @@ impl PluginConfig {
         } else if parsed.thinking_catalog_refresh_sec < 60 {
             parsed.thinking_catalog_refresh_sec = 60;
         }
+        if parsed.sticky_session_ttl_sec == 0 {
+            parsed.sticky_session_ttl_sec = 5_400;
+        } else if parsed.sticky_session_ttl_sec < 60 {
+            parsed.sticky_session_ttl_sec = 60;
+        }
         Ok(parsed)
     }
 }
@@ -102,9 +128,11 @@ pub fn negotiate_schema_version(host_schema_version: u32) -> u32 {
     }
 }
 
-/// Builds the `plugin.register` / `plugin.reconfigure` response payload tailored to `host_schema_version`.
-pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
+/// Builds the `plugin.register` / `plugin.reconfigure` response payload tailored to
+/// `host_schema_version` and active `PluginConfig`.
+pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRegistration {
     let effective_schema = negotiate_schema_version(host_schema_version);
+    let use_sticky_scheduler = cfg.sticky_session_scheduler;
     RpcRegistration {
         schema_version: effective_schema,
         metadata: PluginMetadata {
@@ -147,7 +175,7 @@ pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
                     field_type: "integer".to_string(),
                     default: Some(json!(2)),
                     enum_values: Vec::new(),
-                    description: "Soft per-credential in-flight concurrency ceiling used by SessionBindingAdvisor when assigning new sessions.".to_string(),
+                    description: "Soft per-credential in-flight concurrency ceiling used when assigning new sessions or failing over.".to_string(),
                 },
                 ConfigField {
                     name: "session_spread_window_sec".to_string(),
@@ -161,14 +189,14 @@ pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
                     field_type: "boolean".to_string(),
                     default: Some(json!(true)),
                     enum_values: Vec::new(),
-                    description: "Prefer credentials with a dedicated non-shared proxy_url during new session assignment.".to_string(),
+                    description: "Prefer Antigravity credentials with a dedicated non-shared proxy_url during session assignment and failover.".to_string(),
                 },
                 ConfigField {
                     name: "block_unproxied_antigravity_auths".to_string(),
                     field_type: "boolean".to_string(),
                     default: Some(json!(true)),
                     enum_values: Vec::new(),
-                    description: "Fail-closed outbound guard: reject Antigravity credentials with missing or invalid proxy_url in request.intercept_after before CPA dials Google.".to_string(),
+                    description: "Fail-closed outbound guard: reject Antigravity credentials with missing or invalid proxy_url before CPA dials Google.".to_string(),
                 },
                 ConfigField {
                     name: "block_shared_proxy_antigravity_auths".to_string(),
@@ -177,9 +205,38 @@ pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
                     enum_values: Vec::new(),
                     description: "Stricter fail-closed outbound guard: also reject Antigravity credentials sharing a proxy route with another credential.".to_string(),
                 },
+                ConfigField {
+                    name: "sticky_session_scheduler".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(false)),
+                    enum_values: Vec::new(),
+                    description: "Enable full plugin-managed sticky session affinity (capabilities.scheduler) with unlimited failover across healthy accounts. Recommended with routing.session-affinity: false and max-retry-credentials: 0 for large account pools.".to_string(),
+                },
+                ConfigField {
+                    name: "sticky_session_ttl_sec".to_string(),
+                    field_type: "integer".to_string(),
+                    default: Some(json!(5_400)),
+                    enum_values: Vec::new(),
+                    description: "Sliding idle TTL in seconds for sticky session bindings when sticky_session_scheduler is enabled (default 5400 = 90m).".to_string(),
+                },
+                ConfigField {
+                    name: "sticky_session_subagents".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(false)),
+                    enum_values: Vec::new(),
+                    description: "When sticky_session_scheduler is enabled, pin subagent sessions (X-Parent-Session-Id) to their parent's account instead of spreading across separate accounts.".to_string(),
+                },
+                ConfigField {
+                    name: "sticky_max_failover_hops".to_string(),
+                    field_type: "integer".to_string(),
+                    default: Some(json!(0)),
+                    enum_values: Vec::new(),
+                    description: "Max cross-account failovers per sticky session before returning HTTP 429 (0 = unlimited, keep failing over through all healthy accounts).".to_string(),
+                },
             ],
         },
         capabilities: RpcCapabilities {
+            scheduler: use_sticky_scheduler,
             request_normalizer: true,
             request_interceptor: true,
             request_interceptor_omit_body_before: effective_schema >= 7,
@@ -187,8 +244,8 @@ pub fn build_registration(host_schema_version: u32) -> RpcRegistration {
             request_lifecycle_plugin: effective_schema >= 2,
             response_interceptor: true,
             response_interceptor_omit_request_bodies: effective_schema >= 13,
-            session_binding_advisor: effective_schema >= 14,
-            session_binding_outcome_observer: effective_schema >= 15,
+            session_binding_advisor: !use_sticky_scheduler && effective_schema >= 14,
+            session_binding_outcome_observer: !use_sticky_scheduler && effective_schema >= 15,
             usage_plugin: true,
             management_api: true,
         },

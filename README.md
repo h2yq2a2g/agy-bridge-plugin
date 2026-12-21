@@ -12,10 +12,10 @@ Lean native **CLIProxyAPI (v8.1.29+, Plugin Schema v15)** dynamic-library plugin
    - Promotes dedicated Gemini `/v1beta/models` Google Search grounding requests (`googleSearch` / `googleSearchRetrieval` without `functionDeclarations`) to native Antigravity `requestType: "web_search"`, normalizing snake_case search keys and stripping conflicting `toolConfig.functionCallingConfig`.
    - Non-Gemini requests skip base64 decoding completely; normal Gemini chat payloads skip JSON parsing via a zero-parse byte scan.
 
-3. **Multi-Auth Isolation Advisor & Session Continuity (`SessionBindingAdvisor` + `SessionBindingOutcomeObserver`)**
-   - Warm session hits stay 100% native inside CPA (`session-affinity`) with zero RPC overhead.
-   - New session assignments strictly tier dedicated isolated proxies above shared/missing/invalid proxies, spread sessions across credentials (`session_spread_window_sec`), respect soft concurrency (`max_in_flight_per_auth`), and penalize recent `401`/`403`/`407`/`429`/`5xx` failures.
-   - Normalizes `X-Conversation-Id` → `X-Session-Id`, clears self-referential `X-Parent-Session-Id`, and strips `X-Agy-Bridge*` headers before credential selection.
+3. **Sticky Session Scheduler (`capabilities.scheduler`) & Multi-Auth Isolation Advisor**
+   - **Unlimited-Failover Sticky Scheduler (`sticky_session_scheduler: true`, recommended for large fleets):** Takes full `capabilities.scheduler` control to pin sessions (`session_id -> auth_id` per provider family, sliding `sticky_session_ttl_sec`, optional `sticky_session_subagents`) while seamlessly failing over across **all** healthy accounts (`Acc #1 → #2 → #3 → ... → #N`, configurable via `sticky_max_failover_hops`, `0` = unlimited) instead of stopping at CPA's hardcoded 1-failover Antigravity cap. Pair with CPA `routing.session-affinity: false` and `routing.retry.max-retry-credentials: 0`.
+   - **Native Advisor Mode (`sticky_session_scheduler: false`, default):** Warm session hits stay 100% native inside CPA (`session-affinity`) with zero RPC overhead via `SessionBindingAdvisor` + `SessionBindingOutcomeObserver`.
+   - Both modes strictly tier dedicated isolated proxies above shared/missing/invalid proxies, spread new sessions across credentials (`session_spread_window_sec`), respect soft concurrency (`max_in_flight_per_auth`), penalize recent `401`/`403`/`407`/`429`/`5xx` failures, normalize `X-Conversation-Id` → `X-Session-Id`, clear self-referential `X-Parent-Session-Id`, and strip `X-Agy-Bridge*` headers before credential selection.
 
 4. **Lightweight `/v1beta/models` Thinking & Effort Levels Parity (`response.intercept_after`)**
    - Injects Google Gemini's `thinking` boolean, exact `supportedThinkingLevels` / `defaultThinkingLevel` (sourced live from CPA's `models.json` + `devin_models.json` via `host.http.do` with a 3-hour cache and an embedded offline snapshot, intersected across active providers via `host.auth.models`, and converting budget-only models like Gemini 2.5 / Claude 4.5 using CPA's budget-clamping rules), and missing `supportedGenerationMethods` on `/v1beta/models`.
@@ -62,6 +62,10 @@ plugins:
       prefer_isolated_proxy_auths: true
       block_unproxied_antigravity_auths: true
       block_shared_proxy_antigravity_auths: false
+      sticky_session_scheduler: true
+      sticky_session_ttl_sec: 5400
+      sticky_session_subagents: false
+      sticky_max_failover_hops: 0
 ```
 
 ### 3. Audit Isolation Status

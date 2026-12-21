@@ -412,6 +412,8 @@ pub struct ConfigField {
 #[derive(Debug, Default, Serialize)]
 pub struct RpcCapabilities {
     #[serde(skip_serializing_if = "is_false")]
+    pub scheduler: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub request_normalizer: bool,
     pub request_interceptor: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -533,6 +535,12 @@ pub struct ResponseInterceptResponse {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct SchedulerPickRequest {
+    #[serde(rename = "Provider", default)]
+    pub provider: String,
+    #[serde(rename = "Providers", default)]
+    pub providers: Vec<String>,
+    #[serde(rename = "Model", default)]
+    pub model: String,
     #[serde(rename = "Options", default)]
     pub options: Option<SchedulerOptions>,
     #[serde(rename = "Candidates", default)]
@@ -541,6 +549,8 @@ pub struct SchedulerPickRequest {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct SchedulerOptions {
+    #[serde(rename = "Headers", default)]
+    pub headers: Option<HeaderMap>,
     #[serde(rename = "Metadata", default)]
     pub metadata: Option<Map<String, Value>>,
 }
@@ -561,6 +571,16 @@ pub struct SchedulerPickResponse {
     pub auth_id: String,
     #[serde(rename = "Handled")]
     pub handled: bool,
+    #[serde(rename = "Reject", skip_serializing_if = "is_false")]
+    pub reject: bool,
+    #[serde(rename = "RejectReason", skip_serializing_if = "String::is_empty")]
+    pub reject_reason: String,
+    #[serde(rename = "RejectCode", skip_serializing_if = "String::is_empty")]
+    pub reject_code: String,
+    #[serde(rename = "RejectHTTPStatus", skip_serializing_if = "is_zero_i32")]
+    pub reject_http_status: i32,
+    #[serde(rename = "ExcludeCandidates", skip_serializing_if = "Vec::is_empty")]
+    pub exclude_candidates: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

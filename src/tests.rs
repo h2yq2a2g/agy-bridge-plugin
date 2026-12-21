@@ -1450,3 +1450,329 @@ fn plugin_audit_regressions_source_format_object_thinking_paren_suffixes_and_cac
     let ws_val: Value = serde_json::from_slice(&ws_decoded).expect("json");
     assert!(ws_val["request"].get("tool_config").is_none());
 }
+
+#[test]
+fn sticky_scheduler_register_reconfigure_and_unlimited_multihop_failover() {
+    use crate::abi::METHOD_PLUGIN_RECONFIGURE;
+
+    let rt = PluginRuntime::default();
+    let yaml_on = br#"
+sticky_session_scheduler: true
+sticky_session_ttl_sec: 3600
+sticky_session_subagents: false
+sticky_max_failover_hops: 0
+prefer_isolated_proxy_auths: true
+block_unproxied_antigravity_auths: true
+"#;
+    let reg_req = json!({
+        "config_yaml": BASE64.encode(yaml_on),
+        "schema_version": 15,
+    });
+    let reg_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&reg_req).expect("encode"),
+    ));
+    assert_eq!(reg_env["ok"], true);
+    assert_eq!(reg_env["result"]["capabilities"]["scheduler"], true);
+    assert!(
+        reg_env["result"]["capabilities"]
+            .get("session_binding_advisor")
+            .is_none()
+    );
+    assert!(
+        reg_env["result"]["capabilities"]
+            .get("session_binding_outcome_observer")
+            .is_none()
+    );
+
+    // Seed 5 isolated Antigravity accounts.
+    let all_ids = ["ag-1", "ag-2", "ag-3", "ag-4", "ag-5"];
+    rt.with_advisor(|advisor| {
+        advisor.set_isolation_profiles_for_test(
+            all_ids
+                .iter()
+                .map(|id| make_profile(id, "antigravity", true, false, 0, "isolated"))
+                .collect(),
+        );
+    });
+
+    let pick_for = |sid: &str, ids: &[&str]| -> Value {
+        let cands: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"ID": id, "Provider": "antigravity", "Priority": 0}))
+            .collect();
+        let req = json!({
+            "Provider": "antigravity",
+            "Providers": ["antigravity"],
+            "Model": "gemini-4-neon-xhigh",
+            "Options": {
+                "Headers": { "X-Session-Id": [sid] },
+                "Metadata": { "selection_id": format!("sel-{sid}-{}", ids.len()) }
+            },
+            "Candidates": cands,
+        });
+        decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_SCHEDULER_PICK,
+            &serde_json::to_vec(&req).expect("encode"),
+        ))
+    };
+
+    // Turn 1: binds to first healthy account (a1).
+    let t1 = pick_for("sess-alpha", &all_ids);
+    assert_eq!(t1["result"]["Handled"], true);
+    let a1 = t1["result"]["AuthID"].as_str().expect("a1").to_string();
+
+    // Turns 2 & 3: stay sticky on a1 across subsequent turns.
+    assert_eq!(pick_for("sess-alpha", &all_ids)["result"]["AuthID"], a1);
+    assert_eq!(pick_for("sess-alpha", &all_ids)["result"]["AuthID"], a1);
+
+    // Fail over through all 5 accounts one by one (Acc #1 -> #2 -> #3 -> #4 -> #5),
+    // including the final single-candidate step (`len == 1`).
+    let mut visited = vec![a1.clone()];
+    for hop in 1..all_ids.len() {
+        let remaining: Vec<&str> = all_ids
+            .iter()
+            .copied()
+            .filter(|id| !visited.iter().any(|v| v == id))
+            .collect();
+        let resp = pick_for("sess-alpha", &remaining);
+        assert_eq!(resp["result"]["Handled"], true, "hop {hop} must be handled");
+        let chosen = resp["result"]["AuthID"]
+            .as_str()
+            .expect("chosen auth")
+            .to_string();
+        assert!(
+            !visited.contains(&chosen),
+            "hop {hop} must fail over to an unvisited healthy candidate"
+        );
+        // Once rebound to `chosen`, even when all accounts are healthy again, the session stays on `chosen`.
+        let sticky_check = pick_for("sess-alpha", &all_ids);
+        assert_eq!(
+            sticky_check["result"]["AuthID"], chosen,
+            "session must stay pinned to newly rebound auth after hop {hop}"
+        );
+        visited.push(chosen);
+    }
+    assert_eq!(visited.len(), 5);
+
+    // Verify status endpoint exposes live sticky_scheduler counters.
+    let status_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_MANAGEMENT_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Method": "GET",
+            "Path": "/v0/management/agy-bridge/status"
+        }))
+        .expect("encode"),
+    ));
+    let status_body = BASE64
+        .decode(status_env["result"]["Body"].as_str().expect("status body"))
+        .expect("decode status");
+    let status_json: Value = serde_json::from_slice(&status_body).expect("status json");
+    assert_eq!(status_json["plugin"]["scheduler_mode"], "sticky_scheduler");
+    assert_eq!(status_json["plugin"]["sticky_session_scheduler_active"], true);
+    assert_eq!(status_json["plugin"]["session_binding_advisor_active"], false);
+    assert_eq!(status_json["sticky_scheduler"]["active_sessions"], 1);
+    assert_eq!(status_json["sticky_scheduler"]["bindings_created"], 1);
+    assert_eq!(status_json["sticky_scheduler"]["failovers"], 4);
+    assert_eq!(status_json["sticky_scheduler"]["hits"], 6);
+
+    // Reconfiguring sticky_session_scheduler=false switches back to SessionBindingAdvisor and clears sticky map.
+    let reconf_req = json!({
+        "config_yaml": BASE64.encode(b"sticky_session_scheduler: false\n"),
+        "schema_version": 15,
+    });
+    let reconf_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_RECONFIGURE,
+        &serde_json::to_vec(&reconf_req).expect("encode"),
+    ));
+    assert_eq!(reconf_env["ok"], true);
+    assert!(reconf_env["result"]["capabilities"].get("scheduler").is_none());
+    assert_eq!(
+        reconf_env["result"]["capabilities"]["session_binding_advisor"],
+        true
+    );
+    assert_eq!(
+        rt.with_advisor(|a| a.active_sticky_session_count(std::time::Instant::now())),
+        0
+    );
+}
+
+#[test]
+fn sticky_scheduler_edge_cases_hop_limit_providers_subagents_count_tokens_pin_and_proxy_guard() {
+    let rt = PluginRuntime::default();
+
+    // 1. Hop limit enforcement (`sticky_max_failover_hops: 2`).
+    let reg_hop = json!({
+        "config_yaml": BASE64.encode(b"sticky_session_scheduler: true\nsticky_max_failover_hops: 2\nsticky_session_subagents: false\n"),
+        "schema_version": 15,
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&reg_hop).expect("encode"),
+    );
+    rt.with_advisor(|advisor| {
+        advisor.set_isolation_profiles_for_test(vec![
+            make_profile("ag-1", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-2", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-3", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-4", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-unproxied", "antigravity", false, false, 0, "missing_proxy"),
+        ]);
+    });
+
+    let pick = |headers: Value, metadata: Value, cands: Value| -> Value {
+        let req = json!({
+            "Options": { "Headers": headers, "Metadata": metadata },
+            "Candidates": cands,
+        });
+        decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_SCHEDULER_PICK,
+            &serde_json::to_vec(&req).expect("encode"),
+        ))
+    };
+
+    let c4 = json!([
+        {"ID": "ag-1", "Provider": "antigravity", "Priority": 0},
+        {"ID": "ag-2", "Provider": "antigravity", "Priority": 0},
+        {"ID": "ag-3", "Provider": "antigravity", "Priority": 0},
+        {"ID": "ag-4", "Provider": "antigravity", "Priority": 0}
+    ]);
+    let b0 = pick(json!({"X-Session-Id": ["hop-sess"]}), json!({}), c4.clone());
+    let first = b0["result"]["AuthID"].as_str().expect("first").to_string();
+
+    // Hop 1 succeeds.
+    let rem1: Vec<Value> = c4
+        .as_array()
+        .expect("arr")
+        .iter()
+        .filter(|c| c["ID"] != first)
+        .cloned()
+        .collect();
+    let b1 = pick(json!({"X-Session-Id": ["hop-sess"]}), json!({}), Value::Array(rem1.clone()));
+    assert_eq!(b1["result"]["Handled"], true);
+    let second = b1["result"]["AuthID"].as_str().expect("second").to_string();
+
+    // Hop 2 succeeds.
+    let rem2: Vec<Value> = rem1
+        .into_iter()
+        .filter(|c| c["ID"] != second)
+        .collect();
+    let b2 = pick(json!({"X-Session-Id": ["hop-sess"]}), json!({}), Value::Array(rem2.clone()));
+    assert_eq!(b2["result"]["Handled"], true);
+    let third = b2["result"]["AuthID"].as_str().expect("third").to_string();
+
+    // Hop 3 hits sticky_max_failover_hops=2 -> HTTP 429 rejection.
+    let rem3: Vec<Value> = rem2
+        .into_iter()
+        .filter(|c| c["ID"] != third)
+        .collect();
+    let b3 = pick(json!({"X-Session-Id": ["hop-sess"]}), json!({}), Value::Array(rem3));
+    assert_eq!(b3["result"]["Handled"], true);
+    assert_eq!(b3["result"]["Reject"], true);
+    assert_eq!(b3["result"]["RejectHTTPStatus"], 429);
+    assert_eq!(b3["result"]["RejectCode"], "session_failover_limit_reached");
+
+    // 2. Provider scoping: switching to codex mid-conversation does NOT clobber antigravity binding.
+    let codex_cands = json!([
+        {"ID": "codex-1", "Provider": "codex", "Priority": 0},
+        {"ID": "codex-2", "Provider": "codex", "Priority": 0}
+    ]);
+    let codex_pick = pick(json!({"X-Session-Id": ["hop-sess"]}), json!({}), codex_cands);
+    assert_eq!(codex_pick["result"]["Handled"], true);
+    assert!(codex_pick["result"]["AuthID"].as_str().expect("codex").starts_with("codex-"));
+    // Returning to antigravity still hits `third` cleanly!
+    let ag_back = pick(json!({"X-Session-Id": ["hop-sess"]}), json!({}), c4.clone());
+    assert_eq!(ag_back["result"]["AuthID"], third);
+
+    // 3. Read-only `_count_tokens_operation` peeks binding without mutating counters or creating bindings.
+    let hits_before = rt.with_advisor(|a| a.total_sticky_hits);
+    let created_before = rt.with_advisor(|a| a.total_sticky_bindings_created);
+    let ct_known = pick(
+        json!({"X-Session-Id": ["hop-sess"]}),
+        json!({"_count_tokens_operation": true}),
+        c4.clone(),
+    );
+    assert_eq!(ct_known["result"]["AuthID"], third);
+    let ct_new = pick(
+        json!({"X-Session-Id": ["brand-new-count-only"]}),
+        json!({"_count_tokens_operation": true}),
+        c4.clone(),
+    );
+    assert_eq!(ct_new["result"]["Handled"], true);
+    assert_eq!(rt.with_advisor(|a| a.total_sticky_hits), hits_before);
+    assert_eq!(rt.with_advisor(|a| a.total_sticky_bindings_created), created_before);
+
+    // 4. Explicit `pinned_auth_id` is respected without overwriting sticky binding.
+    let pinned_pick = pick(
+        json!({"X-Session-Id": ["hop-sess"]}),
+        json!({"pinned_auth_id": first}),
+        c4.clone(),
+    );
+    assert_eq!(pinned_pick["result"]["AuthID"], first);
+    assert_eq!(
+        pick(json!({"X-Session-Id": ["hop-sess"]}), json!({}), c4.clone())["result"]["AuthID"],
+        third
+    );
+
+    // 5. Proxy guard inside sticky scheduler: excludes unproxied Antigravity candidates,
+    //    and returns ExcludeCandidates (Handled=false) when all top-tier candidates are blocked.
+    let blocked_only = json!([
+        {"ID": "ag-unproxied", "Provider": "antigravity", "Priority": 0}
+    ]);
+    let blocked_resp = pick(json!({"X-Session-Id": ["guard-sess"]}), json!({}), blocked_only);
+    assert_eq!(blocked_resp["result"]["Handled"], false);
+    assert_eq!(
+        blocked_resp["result"]["ExcludeCandidates"],
+        json!(["ag-unproxied"])
+    );
+
+    // 6. Subagents: when sticky_session_subagents=false, child spreads away from parent.
+    let parent_pick = pick(json!({"X-Session-Id": ["parent-1"]}), json!({}), c4.clone());
+    let parent_auth = parent_pick["result"]["AuthID"].as_str().expect("p").to_string();
+    let child_spread = pick(
+        json!({"X-Session-Id": ["child-1"], "X-Parent-Session-Id": ["parent-1"]}),
+        json!({}),
+        c4.clone(),
+    );
+    assert_ne!(
+        child_spread["result"]["AuthID"].as_str().expect("c"),
+        parent_auth
+    );
+
+    // When sticky_session_subagents=true, new child inherits parent's healthy account.
+    let reg_sub_on = json!({
+        "config_yaml": BASE64.encode(b"sticky_session_scheduler: true\nsticky_session_subagents: true\n"),
+        "schema_version": 15,
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        crate::abi::METHOD_PLUGIN_RECONFIGURE,
+        &serde_json::to_vec(&reg_sub_on).expect("encode"),
+    );
+    let child_inherit = pick(
+        json!({"X-Session-Id": ["child-2"], "X-Parent-Session-Id": ["parent-1"]}),
+        json!({}),
+        c4.clone(),
+    );
+    assert_eq!(child_inherit["result"]["AuthID"], parent_auth);
+
+    // 7. TTL expiration clears old binding cleanly.
+    rt.with_advisor(|a| a.expire_sticky_session_for_test("parent-1"));
+    let active_after_expire = rt.with_advisor(|a| {
+        a.active_sticky_session_count(std::time::Instant::now())
+    });
+    assert!(active_after_expire >= 1); // hop-sess + child-1 + child-2 still live, parent-1 expired
+    // Re-binding parent-1 creates a fresh binding (failover_hops reset to 0).
+    let created_before_rebind = rt.with_advisor(|a| a.total_sticky_bindings_created);
+    let _ = pick(json!({"X-Session-Id": ["parent-1"]}), json!({}), c4);
+    assert_eq!(
+        rt.with_advisor(|a| a.total_sticky_bindings_created),
+        created_before_rebind + 1
+    );
+}

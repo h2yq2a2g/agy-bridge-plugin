@@ -98,6 +98,11 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
         outcomes_unbound,
         credentials_blocked,
         web_search_normalized,
+        sticky_active_sessions,
+        sticky_bindings_created,
+        sticky_hits,
+        sticky_failovers,
+        sticky_failover_rejects,
         stats_by_id,
     ) = rt.with_advisor(|advisor| {
         let profiles = fresh_profiles.unwrap_or_else(|| advisor.cached_isolation_profiles_cloned());
@@ -128,6 +133,11 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
             advisor.total_outcomes_unbound,
             advisor.total_credentials_blocked,
             advisor.total_web_search_normalized,
+            advisor.active_sticky_session_count(now),
+            advisor.total_sticky_bindings_created,
+            advisor.total_sticky_hits,
+            advisor.total_sticky_failovers,
+            advisor.total_sticky_failover_rejects,
             stats_by_id,
         )
     });
@@ -222,6 +232,13 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
     } else {
         negotiated_schema
     };
+    let scheduler_mode = if cfg.sticky_session_scheduler {
+        "sticky_scheduler"
+    } else if effective_schema >= 14 {
+        "session_binding_advisor"
+    } else {
+        "disabled"
+    };
     let pretty = profiles.len() <= 50;
     json_response(
         200,
@@ -231,8 +248,10 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "version": PLUGIN_VERSION,
                 "schema_version": effective_schema,
                 "max_schema_version": crate::abi::SCHEMA_VERSION,
-                "session_binding_advisor_active": effective_schema >= 14,
-                "session_binding_outcome_observer_active": effective_schema >= 15,
+                "scheduler_mode": scheduler_mode,
+                "sticky_session_scheduler_active": cfg.sticky_session_scheduler,
+                "session_binding_advisor_active": !cfg.sticky_session_scheduler && effective_schema >= 14,
+                "session_binding_outcome_observer_active": !cfg.sticky_session_scheduler && effective_schema >= 15,
                 "audit_source": "disk_json_metadata",
                 "audit_note": "Isolation audit reads on-disk auth JSON metadata via host.auth.get. Always restart CLIProxyAPI after bulk-editing proxy_url on disk so in-memory auth.ProxyURL matches.",
             },
@@ -246,6 +265,17 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "outcomes_unbound": outcomes_unbound,
                 "credentials_blocked": credentials_blocked,
                 "web_search_normalized": web_search_normalized,
+            },
+            "sticky_scheduler": {
+                "enabled": cfg.sticky_session_scheduler,
+                "active_sessions": sticky_active_sessions,
+                "bindings_created": sticky_bindings_created,
+                "hits": sticky_hits,
+                "failovers": sticky_failovers,
+                "failover_rejects": sticky_failover_rejects,
+                "ttl_sec": cfg.sticky_session_ttl_sec,
+                "max_failover_hops": cfg.sticky_max_failover_hops,
+                "subagents_inherit_parent": cfg.sticky_session_subagents,
             },
             "summary": {
                 "total_credentials": profiles.len(),
