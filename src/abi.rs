@@ -1,4 +1,4 @@
-//! CLIProxyAPI C ABI v1 & Schema v15 RPC wire definitions and host callback helpers.
+//! CLIProxyAPI C ABI v1 & Schema v16 RPC wire definitions and dual-ABI host callback helpers.
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 pub const ABI_VERSION: u32 = 1;
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 
 // Plugin RPC methods
 pub const METHOD_PLUGIN_REGISTER: &str = "plugin.register";
@@ -28,6 +28,9 @@ pub const METHOD_RESPONSE_INTERCEPT_AFTER: &str = "response.intercept_after";
 
 pub const METHOD_SCHEDULER_PICK: &str = "scheduler.pick";
 pub const METHOD_SESSION_BINDING_OUTCOME: &str = "session_binding.outcome";
+pub const METHOD_SESSION_BINDING_RESTORE_LOOKUP: &str = "session_binding.restore.lookup";
+pub const METHOD_SESSION_BINDING_RESTORE_EVENT: &str = "session_binding.restore.event";
+pub const METHOD_SESSION_BINDING_RESTORE_RELEASE: &str = "session_binding.restore.release";
 pub const METHOD_USAGE_HANDLE: &str = "usage.handle";
 
 pub const METHOD_MANAGEMENT_REGISTER: &str = "management.register";
@@ -39,6 +42,7 @@ pub const METHOD_HOST_HTTP_DO: &str = "host.http.do";
 pub const METHOD_HOST_AUTH_LIST: &str = "host.auth.list";
 pub const METHOD_HOST_AUTH_GET: &str = "host.auth.get";
 pub const METHOD_HOST_AUTH_MODELS: &str = "host.auth.models";
+pub const METHOD_HOST_MODEL_CATALOG: &str = "host.model.catalog";
 
 pub type HeaderMap = BTreeMap<String, Vec<String>>;
 pub type QueryMap = BTreeMap<String, Vec<String>>;
@@ -80,7 +84,19 @@ struct StoredHostApi {
     free_buffer: Option<HostFreeFn>,
 }
 
-static HOST_API: RwLock<Option<StoredHostApi>> = RwLock::new(None);
+#[derive(Clone, Copy)]
+pub struct StoredHostV2 {
+    pub instance: u64,
+    pub call: crate::abi_v2::CpaCallV2,
+}
+
+#[derive(Clone, Copy)]
+enum StoredHostTransport {
+    V1(StoredHostApi),
+    V2(StoredHostV2),
+}
+
+static HOST_API: RwLock<Option<StoredHostTransport>> = RwLock::new(None);
 
 /// Stores the host callback table provided during `cliproxy_plugin_init`.
 ///
@@ -96,10 +112,12 @@ pub unsafe fn install_host_api(host: *const CliproxyHostApi) -> Result<(), &'sta
         if api.abi_version != ABI_VERSION {
             return Err("unsupported host ABI version");
         }
-        api.call.map(|call| StoredHostApi {
-            host_ctx: api.host_ctx as usize,
-            call,
-            free_buffer: api.free_buffer,
+        api.call.map(|call| {
+            StoredHostTransport::V1(StoredHostApi {
+                host_ctx: api.host_ctx as usize,
+                call,
+                free_buffer: api.free_buffer,
+            })
         })
     };
     let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
@@ -107,9 +125,32 @@ pub unsafe fn install_host_api(host: *const CliproxyHostApi) -> Result<(), &'sta
     Ok(())
 }
 
-pub fn clear_host_api() {
+/// Stores the ABI v2 host callback table provided during `cliproxy_plugin_init_v2`.
+pub fn install_host_api_v2(host: StoredHostV2) {
     let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
+    *guard = Some(StoredHostTransport::V2(host));
+}
+
+pub fn clear_host_api_v1_if_active() {
+    let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
+    if matches!(*guard, Some(StoredHostTransport::V1(_))) {
+        *guard = None;
+    }
+}
+
+pub fn clear_host_api_v2_if_instance(instance: u64) {
+    let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
+    if matches!(*guard, Some(StoredHostTransport::V2(v2)) if v2.instance == instance) {
+        *guard = None;
+    }
+}
+
+pub fn active_abi_version() -> u32 {
+    match *HOST_API.read().unwrap_or_else(|e| e.into_inner()) {
+        Some(StoredHostTransport::V2(_)) => 2,
+        Some(StoredHostTransport::V1(_)) => 1,
+        None => 0,
+    }
 }
 
 pub fn has_host_api() -> bool {
@@ -179,13 +220,21 @@ impl Drop for HostBufferGuard {
     }
 }
 
-/// Invokes a CPA host callback RPC method (e.g., `host.auth.list`, `host.log`).
+/// Invokes a CPA host callback RPC method (e.g., `host.auth.list`, `host.log`, `host.model.catalog`),
+/// transparently routing over whichever native ABI (v1 JSON or v2 Protobuf) initialized this plugin.
 pub fn host_call_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     method: &str,
     request: &Req,
 ) -> Result<Resp, String> {
-    let api = (*HOST_API.read().unwrap_or_else(|e| e.into_inner()))
+    let transport = (*HOST_API.read().unwrap_or_else(|e| e.into_inner()))
         .ok_or_else(|| "host callback api unavailable".to_string())?;
+
+    let api = match transport {
+        StoredHostTransport::V2(v2) => {
+            return crate::abi_v2::host_call_v2_json(v2, method, request);
+        }
+        StoredHostTransport::V1(v1) => v1,
+    };
 
     let c_method = CString::new(method).map_err(|_| "invalid host method name".to_string())?;
     let payload = serde_json::to_vec(request).map_err(|e| format!("encode host request: {e}"))?;
@@ -242,6 +291,16 @@ pub fn host_call_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     envelope
         .result
         .ok_or_else(|| format!("host call {method} missing result"))
+}
+
+pub fn host_http_do_raw(req: &HostHttpRequest<'_>) -> Result<(i32, Vec<u8>), String> {
+    let transport = (*HOST_API.read().unwrap_or_else(|e| e.into_inner()))
+        .ok_or_else(|| "host callback api unavailable".to_string())?;
+    if let StoredHostTransport::V2(v2) = transport {
+        return crate::abi_v2::host_http_do_v2(v2, req);
+    }
+    let resp: HostHttpResponse = host_call_json(METHOD_HOST_HTTP_DO, req)?;
+    Ok((resp.status_code, resp.body))
 }
 
 pub fn host_log(level: &str, message: &str, fields: Option<Value>) {
@@ -429,6 +488,8 @@ pub struct RpcCapabilities {
     pub session_binding_advisor: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub session_binding_outcome_observer: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub session_binding_restorer: bool,
     pub usage_plugin: bool,
     pub management_api: bool,
 }
@@ -591,6 +652,90 @@ pub struct SessionBindingOutcomeEvent {
     pub selection_id: String,
 }
 
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct SessionBindingRestoreLookupRequest {
+    #[serde(default)]
+    pub binding_key: String,
+    #[serde(default)]
+    pub session_key: String,
+    #[serde(default)]
+    pub alias_session_keys: Vec<String>,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub affinity_ttl: i64,
+    #[serde(default)]
+    pub host_started_at: String,
+    #[serde(default)]
+    pub now: String,
+    #[serde(default)]
+    pub candidates: Vec<SchedulerAuthCandidate>,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct SessionBindingRestoreLookupResponse {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub auth_id: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub handled: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub last_active_at: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub expires_at: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub cross_account: bool,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct SessionBindingRestoreEvent {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub binding_key: String,
+    #[serde(default)]
+    pub session_key: String,
+    #[serde(default)]
+    pub alias_session_keys: Vec<String>,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub auth_id: String,
+    #[serde(default)]
+    pub affinity_ttl: i64,
+    #[serde(default)]
+    pub observed_at: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub host_started_at: String,
+    #[serde(default)]
+    pub cross_account: bool,
+    #[serde(default)]
+    pub committed: bool,
+    #[serde(default)]
+    pub sequence: u64,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct SessionBindingRestoreReleaseEvent {
+    #[serde(default)]
+    pub session_keys: Vec<String>,
+    #[serde(default)]
+    pub binding_keys: Vec<String>,
+    #[serde(default)]
+    pub auth_id: String,
+    #[serde(default)]
+    pub exclude_models: Vec<String>,
+    #[serde(default)]
+    pub released_at: String,
+    #[serde(default)]
+    pub sequence: u64,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct UsageRecord {
     #[serde(rename = "RequestID", default)]
@@ -732,6 +877,48 @@ pub struct HostAuthModelsEntry {
     pub provider: String,
     #[serde(default)]
     pub models: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct HostModelCatalogRequest {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HostModelCatalogResponse {
+    #[serde(default)]
+    pub models: Vec<HostModelCatalogEntry>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct HostModelCatalogThinking {
+    #[serde(default)]
+    pub min: i64,
+    #[serde(default)]
+    pub max: i64,
+    #[serde(default)]
+    pub zero_allowed: bool,
+    #[serde(default)]
+    pub dynamic_allowed: bool,
+    #[serde(default)]
+    pub disable_type: String,
+    #[serde(default)]
+    pub levels: Vec<String>,
+    #[serde(default)]
+    pub modes: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct HostModelCatalogEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub thinking: Option<HostModelCatalogThinking>,
+    #[serde(default)]
+    pub providers: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

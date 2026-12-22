@@ -19,9 +19,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::abi::{
-    HeaderMap, HostAuthModelsRequest, HostAuthModelsResponse, HostHttpRequest, HostHttpResponse,
-    METHOD_HOST_AUTH_MODELS, METHOD_HOST_HTTP_DO, ResponseInterceptResponse, has_host_api,
-    host_call_json, host_log,
+    HeaderMap, HostAuthModelsRequest, HostAuthModelsResponse, HostHttpRequest,
+    HostModelCatalogEntry, HostModelCatalogRequest, HostModelCatalogResponse,
+    METHOD_HOST_AUTH_MODELS, METHOD_HOST_MODEL_CATALOG, ResponseInterceptResponse, has_host_api,
+    host_call_json, host_http_do_raw, host_log,
 };
 use crate::config::PluginConfig;
 
@@ -43,6 +44,8 @@ const CATALOG_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 const CATALOG_COLD_WAIT: Duration = Duration::from_millis(2_500);
 const AUTH_MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
 const AUTH_MODELS_ERROR_BACKOFF: Duration = Duration::from_secs(15);
+const HOST_CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
+const HOST_CATALOG_ERROR_BACKOFF: Duration = Duration::from_secs(15);
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 
 /// Discrete thinking levels recognized by both Antigravity Desktop and CLIProxyAPI, ordered
@@ -99,15 +102,142 @@ struct CatalogModelRecord {
     thinking: Option<ThinkingSpec>,
 }
 
-/// Outcome of looking up a model ID in CLIProxyAPI's thinking catalog.
+/// Outcome of looking up a model ID in `host.model.catalog` or CLIProxyAPI's `models.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThinkingLookup {
-    /// Model is known in `models.json` and supports thinking with these canonical levels.
+    /// Model is known and supports thinking with these canonical levels.
     WithLevels(Vec<String>),
-    /// Model is known in `models.json` and explicitly has no thinking support (`thinking: null`).
+    /// Model is known to support thinking (e.g. single fixed level or dynamic budget without discrete dropdown).
+    BooleanTrue,
+    /// Model is known and explicitly has no thinking support (`thinking: null`).
     NoThinking,
-    /// Model is not listed in `models.json` (e.g. unknown custom model).
+    /// Model is not listed (e.g. unknown custom model).
     Unknown,
+}
+
+type HostCatalogRecord = (Vec<String>, Option<Vec<String>>, bool);
+pub type ProvidersByModelMap = HashMap<String, Vec<String>>;
+pub type ResolvedModelListCatalog = (
+    Arc<ThinkingCatalog>,
+    Arc<ProvidersByModelMap>,
+    Arc<HostCatalogSnapshot>,
+);
+
+#[derive(Debug, Clone, Default)]
+pub struct HostCatalogSnapshot {
+    /// `model_id_lower -> (providers, Option<levels>, supports_thinking)` where `supports_thinking = true`
+    /// whenever CPA's registry declares `thinking != null` with levels/min/max/dynamic_allowed.
+    by_model_id: HashMap<String, Vec<HostCatalogRecord>>,
+    pub model_count: usize,
+    pub thinking_count: usize,
+}
+
+impl HostCatalogSnapshot {
+    pub fn from_entries(entries: &[HostModelCatalogEntry]) -> Self {
+        let mut by_model_id: HashMap<String, Vec<HostCatalogRecord>> = HashMap::new();
+        let mut thinking_ids: HashSet<String> = HashSet::new();
+        let mut all_ids: HashSet<String> = HashSet::new();
+
+        for entry in entries {
+            // Preserve parenthesized thinking directives (e.g. `model(none)`, `model(high)`)
+            // in the host catalog key so they never collide with the base model entry.
+            let id = strip_models_prefix(&entry.id).trim().to_ascii_lowercase();
+            if id.is_empty() {
+                continue;
+            }
+            all_ids.insert(id.clone());
+            let (levels_opt, is_thinking) = match entry.thinking.as_ref() {
+                Some(t) => {
+                    let spec = ThinkingSpec {
+                        levels: t.levels.clone(),
+                        min: t.min,
+                        max: t.max,
+                    };
+                    let levels = resolve_thinking_levels(&spec);
+                    let supports = !levels.is_empty() || t.min > 0 || t.max > 0 || t.dynamic_allowed;
+                    let lvls = if levels.is_empty() { None } else { Some(levels) };
+                    (lvls, supports)
+                }
+                None => (None, false),
+            };
+            if is_thinking {
+                thinking_ids.insert(id.clone());
+            }
+            let providers: Vec<String> = entry
+                .providers
+                .iter()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .collect();
+            by_model_id
+                .entry(id)
+                .or_default()
+                .push((providers, levels_opt, is_thinking));
+        }
+
+        Self {
+            by_model_id,
+            model_count: all_ids.len(),
+            thinking_count: thinking_ids.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_model_id.is_empty()
+    }
+
+    pub fn lookup(&self, model_id: &str, active_providers: Option<&[String]>) -> ThinkingLookup {
+        let raw_clean = strip_models_prefix(model_id).trim().to_ascii_lowercase();
+        if raw_clean.is_empty() {
+            return ThinkingLookup::Unknown;
+        }
+        let entries = match self.by_model_id.get(&raw_clean) {
+            Some(list) if !list.is_empty() => list,
+            _ => return ThinkingLookup::Unknown,
+        };
+
+        let mut matched_any = false;
+        let mut intersection: Option<Vec<String>> = None;
+
+        for (entry_providers, levels_opt, is_thinking) in entries {
+            if let Some(active) = active_providers
+                && !active.is_empty()
+                && !entry_providers.is_empty()
+                && !entry_providers.iter().any(|p| active.iter().any(|a| a == p))
+            {
+                continue;
+            }
+            matched_any = true;
+            if !*is_thinking {
+                return ThinkingLookup::NoThinking;
+            }
+            if let Some(levels) = levels_opt
+                && !levels.is_empty()
+            {
+                intersection = Some(match intersection {
+                    None => levels.clone(),
+                    Some(prev) => intersect_levels(&prev, levels),
+                });
+            }
+        }
+
+        if !matched_any {
+            return ThinkingLookup::Unknown;
+        }
+        match intersection {
+            Some(levels) if levels.len() >= 2 => ThinkingLookup::WithLevels(levels),
+            Some(levels) if levels.is_empty() => ThinkingLookup::NoThinking,
+            _ => ThinkingLookup::BooleanTrue,
+        }
+    }
+
+    fn collect_thinking_bases(&self, out: &mut HashSet<String>) {
+        for (id, entries) in &self.by_model_id {
+            if entries.iter().any(|(_, _, is_thinking)| *is_thinking) {
+                out.insert(id.clone());
+            }
+        }
+    }
 }
 
 /// Indexed per-section and global thinking capability catalog parsed from CPA's `models.json`.
@@ -306,6 +436,14 @@ impl ThinkingCatalog {
         self.models_with_levels
     }
 
+    fn collect_thinking_bases(&self, out: &mut HashSet<String>) {
+        for (id, record) in &self.by_model_id {
+            if record.as_ref().is_some_and(|lvls| !lvls.is_empty()) {
+                out.insert(id.clone());
+            }
+        }
+    }
+
     /// Resolves thinking capabilities for `model_id`, preferring active provider section(s)
     /// reported by `host.auth.models` (intersected across multiple routes) and falling back
     /// to global section-priority lookup when provider ownership is unknown (e.g. Home mode).
@@ -375,7 +513,7 @@ impl ThinkingCatalog {
                         Some(prev) => intersect_levels(&prev, &levels),
                     });
                 }
-                ThinkingLookup::Unknown => {}
+                ThinkingLookup::BooleanTrue | ThinkingLookup::Unknown => {}
             }
         }
 
@@ -607,16 +745,29 @@ impl Drop for CatalogRefreshGuard<'_> {
 
 #[derive(Default)]
 struct AuthModelsCache {
+    generation: u64,
+    in_flight: bool,
     fetched_at: Option<Instant>,
     last_failed: bool,
     providers_by_model: Arc<HashMap<String, Vec<String>>>,
 }
 
-/// Lock-partitioned runtime cache for CPA `models.json` thinking metadata and `host.auth.models`.
+#[derive(Default)]
+struct HostModelCatalogCache {
+    generation: u64,
+    in_flight: bool,
+    last_ok: Option<Instant>,
+    last_attempt: Option<Instant>,
+    last_error: Option<String>,
+    snapshot: Arc<HostCatalogSnapshot>,
+}
+
+/// Lock-partitioned runtime cache for live `host.model.catalog`, CPA `models.json`, and `host.auth.models`.
 pub struct ThinkingCatalogCache {
     catalog: RwLock<Arc<ThinkingCatalog>>,
     refresh: (Mutex<CatalogRefreshState>, Condvar),
     auth_models: Mutex<AuthModelsCache>,
+    host_catalog: Mutex<HostModelCatalogCache>,
 }
 
 impl Default for ThinkingCatalogCache {
@@ -625,6 +776,7 @@ impl Default for ThinkingCatalogCache {
             catalog: RwLock::new(Arc::new(embedded_thinking_catalog().clone())),
             refresh: (Mutex::new(CatalogRefreshState::default()), Condvar::new()),
             auth_models: Mutex::new(AuthModelsCache::default()),
+            host_catalog: Mutex::new(HostModelCatalogCache::default()),
         }
     }
 }
@@ -656,8 +808,18 @@ impl ThinkingCatalogCache {
         }
         {
             let mut guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.in_flight = false;
             guard.fetched_at = None;
             guard.last_failed = false;
+        }
+        {
+            let mut guard = self.host_catalog.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.in_flight = false;
+            guard.last_ok = None;
+            guard.last_attempt = None;
+            guard.last_error = None;
         }
     }
 
@@ -675,22 +837,34 @@ impl ThinkingCatalogCache {
         self.write_catalog(Arc::new(embedded_thinking_catalog().clone()));
         {
             let mut guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.in_flight = false;
             guard.providers_by_model = Arc::new(HashMap::new());
             guard.fetched_at = None;
             guard.last_failed = false;
         }
+        {
+            let mut guard = self.host_catalog.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.in_flight = false;
+            guard.snapshot = Arc::new(HostCatalogSnapshot::default());
+            guard.last_ok = None;
+            guard.last_attempt = None;
+            guard.last_error = None;
+        }
     }
 
-    /// Returns a fresh-enough `(ThinkingCatalog, providers_by_model)` pair for `/v1beta/models`
-    /// enrichment, performing bounded single-flight live refresh via `host.http.do` when stale.
+    /// Returns `(ThinkingCatalog, providers_by_model, host_catalog_snapshot)` for `/v1beta/models`
+    /// enrichment, preferring live `host.model.catalog` (CPA v8.1.36+) with `models.json` fallback.
     pub fn resolve_for_model_list(
         &self,
         cfg: &PluginConfig,
         force_refresh: bool,
-    ) -> (Arc<ThinkingCatalog>, Arc<HashMap<String, Vec<String>>>) {
+    ) -> ResolvedModelListCatalog {
         self.maybe_refresh_catalog(cfg, force_refresh);
         let providers = self.resolve_auth_providers(force_refresh);
-        (self.snapshot(), providers)
+        let host_cat = self.resolve_host_catalog(force_refresh);
+        (self.snapshot(), providers, host_cat)
     }
 
     pub fn status_json(&self) -> Value {
@@ -707,6 +881,18 @@ impl ThinkingCatalogCache {
             .lock()
             .map(|g| g.providers_by_model.len())
             .unwrap_or(0);
+        let (host_models, host_thinking, host_age, host_err) = self
+            .host_catalog
+            .lock()
+            .map(|g| {
+                (
+                    g.snapshot.model_count,
+                    g.snapshot.thinking_count,
+                    g.last_ok.map(|t| t.elapsed().as_secs()),
+                    g.last_error.clone(),
+                )
+            })
+            .unwrap_or((0, 0, None, None));
         json!({
             "source": cat.source(),
             "models_indexed": cat.models_indexed(),
@@ -714,6 +900,12 @@ impl ThinkingCatalogCache {
             "auth_models_mapped": auth_model_count,
             "last_refresh_age_sec": last_ok_age_sec,
             "last_error": last_error,
+            "host_catalog": {
+                "models": host_models,
+                "thinking_models": host_thinking,
+                "last_refresh_age_sec": host_age,
+                "last_error": host_err,
+            }
         })
     }
 
@@ -830,37 +1022,92 @@ impl ThinkingCatalogCache {
         if !has_host_api() {
             return Arc::new(HashMap::new());
         }
-        {
-            let guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
+        let start_gen = {
+            let mut guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
             let ttl = if guard.last_failed {
                 AUTH_MODELS_ERROR_BACKOFF
             } else {
                 AUTH_MODELS_CACHE_TTL
             };
-            if !force_refresh && guard.fetched_at.is_some_and(|t| t.elapsed() < ttl) {
+            if (!force_refresh && guard.fetched_at.is_some_and(|t| t.elapsed() < ttl))
+                || guard.in_flight
+            {
                 return Arc::clone(&guard.providers_by_model);
             }
-        }
-
-        let fetched = match host_call_json::<HostAuthModelsRequest, HostAuthModelsResponse>(
-            METHOD_HOST_AUTH_MODELS,
-            &HostAuthModelsRequest {},
-        ) {
-            Ok(resp) => build_providers_by_model(&resp),
-            Err(_) => {
-                let mut guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
-                guard.fetched_at = Some(Instant::now());
-                guard.last_failed = true;
-                return Arc::clone(&guard.providers_by_model);
-            }
+            guard.in_flight = true;
+            guard.generation
         };
 
-        let shared = Arc::new(fetched);
+        let fetched = host_call_json::<HostAuthModelsRequest, HostAuthModelsResponse>(
+            METHOD_HOST_AUTH_MODELS,
+            &HostAuthModelsRequest {},
+        );
         let mut guard = self.auth_models.lock().unwrap_or_else(|e| e.into_inner());
-        guard.providers_by_model = Arc::clone(&shared);
+        if guard.generation != start_gen {
+            return Arc::clone(&guard.providers_by_model);
+        }
+        guard.in_flight = false;
         guard.fetched_at = Some(Instant::now());
-        guard.last_failed = false;
-        shared
+        match fetched {
+            Ok(resp) => {
+                let shared = Arc::new(build_providers_by_model(&resp));
+                guard.providers_by_model = Arc::clone(&shared);
+                guard.last_failed = false;
+                shared
+            }
+            Err(_) => {
+                guard.last_failed = true;
+                Arc::clone(&guard.providers_by_model)
+            }
+        }
+    }
+
+    fn resolve_host_catalog(&self, force_refresh: bool) -> Arc<HostCatalogSnapshot> {
+        if !has_host_api() {
+            return Arc::new(HostCatalogSnapshot::default());
+        }
+        let start_gen = {
+            let mut guard = self.host_catalog.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh = !force_refresh
+                && guard
+                    .last_ok
+                    .is_some_and(|t| t.elapsed() < HOST_CATALOG_CACHE_TTL);
+            let in_backoff = !force_refresh
+                && guard
+                    .last_attempt
+                    .is_some_and(|t| t.elapsed() < HOST_CATALOG_ERROR_BACKOFF)
+                && guard.last_error.is_some();
+            if fresh || in_backoff || guard.in_flight {
+                return Arc::clone(&guard.snapshot);
+            }
+            guard.in_flight = true;
+            guard.generation
+        };
+
+        let fetched = host_call_json::<HostModelCatalogRequest, HostModelCatalogResponse>(
+            METHOD_HOST_MODEL_CATALOG,
+            &HostModelCatalogRequest::default(),
+        );
+        let mut guard = self.host_catalog.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != start_gen {
+            return Arc::clone(&guard.snapshot);
+        }
+        guard.in_flight = false;
+        let now = Instant::now();
+        guard.last_attempt = Some(now);
+        match fetched {
+            Ok(resp) => {
+                let shared = Arc::new(HostCatalogSnapshot::from_entries(&resp.models));
+                guard.snapshot = Arc::clone(&shared);
+                guard.last_ok = Some(now);
+                guard.last_error = None;
+                shared
+            }
+            Err(err) => {
+                guard.last_error = Some(err);
+                Arc::clone(&guard.snapshot)
+            }
+        }
     }
 }
 
@@ -915,17 +1162,17 @@ fn host_http_get(url: &str) -> Result<Vec<u8>, String> {
         url,
         headers: Some(headers),
     };
-    let resp: HostHttpResponse = host_call_json(METHOD_HOST_HTTP_DO, &req)?;
-    if !(200..300).contains(&resp.status_code) {
-        return Err(format!("HTTP {} from {url}", resp.status_code));
+    let (status_code, body) = host_http_do_raw(&req)?;
+    if !(200..300).contains(&status_code) {
+        return Err(format!("HTTP {status_code} from {url}"));
     }
-    if resp.body.is_empty() {
+    if body.is_empty() {
         return Err(format!("empty response body from {url}"));
     }
-    if resp.body.len() > MAX_CATALOG_BYTES {
+    if body.len() > MAX_CATALOG_BYTES {
         return Err(format!("catalog exceeded {MAX_CATALOG_BYTES} bytes from {url}"));
     }
-    Ok(resp.body)
+    Ok(body)
 }
 
 fn fetch_catalog_via_host_http(custom_url: &str) -> Result<ThinkingCatalog, String> {
@@ -1037,14 +1284,20 @@ pub fn infer_thinking_support(model_id: &str) -> bool {
         || lower.contains("-r1")
 }
 
-/// Set `thinking` boolean only when absent (or when upgrading an explicit boolean `false` -> `true`
-/// for a catalog-verified thinking model), preserving any structured object `"thinking": { ... }`.
-fn set_thinking_bool_preserving_object(obj: &mut Map<String, Value>, value: bool, upgrade_false: bool) -> bool {
+/// Set `thinking` boolean only when absent, when upgrading an explicit `false` -> `true`
+/// (`upgrade_false`), or when explicitly downgrading `true` -> `false` (`downgrade_true`,
+/// used only for disabled directives like `(none)`/`(0)`). Preserves structured `"thinking": { ... }`.
+fn set_thinking_bool_preserving_object(
+    obj: &mut Map<String, Value>,
+    value: bool,
+    upgrade_false: bool,
+    downgrade_true: bool,
+) -> bool {
     match obj.get("thinking") {
         Some(Value::Object(_)) => false,
         Some(Value::Bool(cur)) => {
-            if upgrade_false && value && !*cur {
-                obj.insert("thinking".to_string(), Value::Bool(true));
+            if (upgrade_false && value && !*cur) || (downgrade_true && !value && *cur) {
+                obj.insert("thinking".to_string(), Value::Bool(value));
                 true
             } else {
                 false
@@ -1065,13 +1318,84 @@ fn supported_levels_missing_or_empty(obj: &Map<String, Value>) -> bool {
     }
 }
 
-/// Enriches a single Gemini `/v1beta/models` model entry in-place using `catalog` and optional
-/// active provider ownership from `host.auth.models`.
+/// Returns `true` when stripping effort / `-tiered` / `(...)` modifiers yields a base model ID
+/// that is present in `thinking_bases` (dynamically discovered from `host.model.catalog`, the
+/// live `/v1beta/models` list, or `models.json` — zero hardcoded model names).
+fn inherits_thinking_from_base(bare_id: &str, thinking_bases: &HashSet<String>) -> bool {
+    if thinking_bases.is_empty() {
+        return false;
+    }
+    let mut cur = normalize_lookup_id(bare_id);
+    let mut stripped_any = cur != strip_models_prefix(bare_id).trim().to_ascii_lowercase();
+    loop {
+        if stripped_any && thinking_bases.contains(&cur) {
+            return true;
+        }
+        let mut changed = false;
+        for level in CANONICAL_THINKING_LEVELS {
+            let suffix = format!("-{level}");
+            if let Some(base) = cur.strip_suffix(&suffix)
+                && !base.is_empty()
+            {
+                cur = base.to_string();
+                stripped_any = true;
+                changed = true;
+                break;
+            }
+        }
+        if !changed
+            && let Some(base) = cur.strip_suffix("-tiered")
+            && !base.is_empty()
+        {
+            cur = base.to_string();
+            stripped_any = true;
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    false
+}
+
+fn entry_already_declares_thinking(obj: &Map<String, Value>) -> bool {
+    match obj.get("thinking") {
+        Some(Value::Bool(true)) => return true,
+        Some(Value::Object(map)) if !map.is_empty() => return true,
+        _ => {}
+    }
+    obj.get("supportedThinkingLevels")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+/// Enriches a single Gemini `/v1beta/models` model entry in-place using live `host.model.catalog`
+/// first, dynamic base-model inheritance second, `models.json` catalog third, and heuristic last.
 pub fn enrich_gemini_model_entry_with_catalog(
     obj: &mut Map<String, Value>,
     inject_thinking: bool,
     catalog: &ThinkingCatalog,
     providers_by_model: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    let mut thinking_bases = HashSet::new();
+    catalog.collect_thinking_bases(&mut thinking_bases);
+    enrich_gemini_model_entry_full(
+        obj,
+        inject_thinking,
+        catalog,
+        providers_by_model,
+        None,
+        &thinking_bases,
+    )
+}
+
+pub fn enrich_gemini_model_entry_full(
+    obj: &mut Map<String, Value>,
+    inject_thinking: bool,
+    catalog: &ThinkingCatalog,
+    providers_by_model: Option<&HashMap<String, Vec<String>>>,
+    host_catalog: Option<&HostCatalogSnapshot>,
+    thinking_bases: &HashSet<String>,
 ) -> bool {
     let raw_name = obj
         .get("name")
@@ -1128,7 +1452,7 @@ pub fn enrich_gemini_model_entry_with_catalog(
 
     if inject_thinking {
         if has_disabled_thinking_paren_suffix(bare_id) {
-            if set_thinking_bool_preserving_object(obj, false, false) {
+            if set_thinking_bool_preserving_object(obj, false, false, true) {
                 changed = true;
             }
             return changed;
@@ -1138,11 +1462,45 @@ pub fn enrich_gemini_model_entry_with_catalog(
         let active_providers = providers_by_model
             .and_then(|map| map.get(&lookup_key))
             .map(Vec::as_slice);
-        let lookup = catalog.lookup(bare_id, active_providers);
 
-        match lookup {
+        // Tier 1: Live CPA registry (`host.model.catalog`), falling back to Tier 2 (base
+        // inheritance for effort/`-tiered` variants missing Thinking on their own registry entry)
+        // and Tier 3 (`models.json`) when host catalog has no thinking metadata.
+        let host_lookup = host_catalog
+            .filter(|hc| !hc.is_empty())
+            .map(|hc| hc.lookup(bare_id, active_providers))
+            .unwrap_or(ThinkingLookup::Unknown);
+
+        let effective = match host_lookup {
+            ThinkingLookup::WithLevels(levels) => ThinkingLookup::WithLevels(levels),
+            ThinkingLookup::BooleanTrue => ThinkingLookup::BooleanTrue,
+            ThinkingLookup::NoThinking => {
+                // Only inherit `thinking: true` from a confirmed base model for effort/`-tiered`
+                // variants (e.g. `gemini-helium-xhigh` inheriting from `gemini-helium`).
+                // Never override an authoritative host-catalog `NoThinking` on a standalone model
+                // with stale `models.json`.
+                if inherits_thinking_from_base(bare_id, thinking_bases) {
+                    ThinkingLookup::BooleanTrue
+                } else {
+                    ThinkingLookup::NoThinking
+                }
+            }
+            ThinkingLookup::Unknown => match catalog.lookup(bare_id, active_providers) {
+                ThinkingLookup::WithLevels(levels) => ThinkingLookup::WithLevels(levels),
+                ThinkingLookup::BooleanTrue => ThinkingLookup::BooleanTrue,
+                other => {
+                    if inherits_thinking_from_base(bare_id, thinking_bases) {
+                        ThinkingLookup::BooleanTrue
+                    } else {
+                        other
+                    }
+                }
+            },
+        };
+
+        match effective {
             ThinkingLookup::WithLevels(levels) => {
-                if set_thinking_bool_preserving_object(obj, true, true) {
+                if set_thinking_bool_preserving_object(obj, true, true, false) {
                     changed = true;
                 }
                 if !has_effort_suffix(bare_id) && levels.len() >= 2 {
@@ -1164,13 +1522,26 @@ pub fn enrich_gemini_model_entry_with_catalog(
                     }
                 }
             }
+            ThinkingLookup::BooleanTrue => {
+                if set_thinking_bool_preserving_object(obj, true, true, false) {
+                    changed = true;
+                }
+            }
             ThinkingLookup::NoThinking => {
-                if set_thinking_bool_preserving_object(obj, false, false) {
+                // Do not downgrade an upstream `thinking: true` when it already carries levels.
+                let has_levels = !supported_levels_missing_or_empty(obj);
+                if !has_levels && set_thinking_bool_preserving_object(obj, false, false, false) {
                     changed = true;
                 }
             }
             ThinkingLookup::Unknown => {
-                if set_thinking_bool_preserving_object(obj, infer_thinking_support(bare_id), false) {
+                // Never clobber an explicit upstream `thinking: true` on unknown/custom models.
+                if set_thinking_bool_preserving_object(
+                    obj,
+                    infer_thinking_support(bare_id),
+                    false,
+                    false,
+                ) {
                     changed = true;
                 }
             }
@@ -1198,6 +1569,19 @@ pub fn rewrite_model_list_bytes_with_catalog(
     catalog: &ThinkingCatalog,
     providers_by_model: Option<&HashMap<String, Vec<String>>>,
 ) -> Option<ResponseInterceptResponse> {
+    rewrite_model_list_bytes_full(body, cfg, catalog, providers_by_model, None)
+}
+
+/// Rewrites `/v1beta/models` using live `host.model.catalog` (Tier 1), dynamic base-model
+/// inheritance across live host catalog + response list + `models.json` (Tier 2),
+/// `models.json` snapshot (Tier 3), and name heuristic (Tier 4).
+pub fn rewrite_model_list_bytes_full(
+    body: &[u8],
+    cfg: &PluginConfig,
+    catalog: &ThinkingCatalog,
+    providers_by_model: Option<&HashMap<String, Vec<String>>>,
+    host_catalog: Option<&HostCatalogSnapshot>,
+) -> Option<ResponseInterceptResponse> {
     if body.is_empty() {
         return None;
     }
@@ -1205,14 +1589,41 @@ pub fn rewrite_model_list_bytes_with_catalog(
     let mut parsed: Value = serde_json::from_slice(body).ok()?;
     let mut changed = false;
 
+    let mut thinking_bases = HashSet::new();
+    if cfg.inject_thinking_metadata {
+        catalog.collect_thinking_bases(&mut thinking_bases);
+        if let Some(hc) = host_catalog {
+            hc.collect_thinking_bases(&mut thinking_bases);
+        }
+        if let Some(models) = parsed.get("models").and_then(Value::as_array) {
+            for item in models {
+                if let Some(obj) = item.as_object()
+                    && entry_already_declares_thinking(obj)
+                    && let Some(raw) = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .or_else(|| obj.get("id").and_then(Value::as_str))
+                    && !has_effort_suffix(raw)
+                {
+                    let base = strip_models_prefix(raw).trim().to_ascii_lowercase();
+                    if !base.is_empty() {
+                        thinking_bases.insert(base);
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(models) = parsed.get_mut("models").and_then(Value::as_array_mut) {
         for item in models.iter_mut() {
             if let Some(obj) = item.as_object_mut()
-                && enrich_gemini_model_entry_with_catalog(
+                && enrich_gemini_model_entry_full(
                     obj,
                     cfg.inject_thinking_metadata,
                     catalog,
                     providers_by_model,
+                    host_catalog,
+                    &thinking_bases,
                 )
             {
                 changed = true;
@@ -1220,11 +1631,13 @@ pub fn rewrite_model_list_bytes_with_catalog(
         }
     } else if let Some(obj) = parsed.as_object_mut()
         && obj.contains_key("name")
-        && enrich_gemini_model_entry_with_catalog(
+        && enrich_gemini_model_entry_full(
             obj,
             cfg.inject_thinking_metadata,
             catalog,
             providers_by_model,
+            host_catalog,
+            &thinking_bases,
         )
     {
         changed = true;

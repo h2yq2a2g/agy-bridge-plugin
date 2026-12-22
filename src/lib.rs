@@ -1,12 +1,15 @@
-//! `agy-bridge-plugin` — Lean native CLIProxyAPI Schema v15 plugin for `agy-bridge`.
+//! `agy-bridge-plugin` — Lean native CLIProxyAPI ABI v1/v2 Schema v16 plugin for `agy-bridge`.
 
 pub mod abi;
+pub mod abi_v2;
+pub mod abi_v2_contract;
 pub mod advisor;
 pub mod catalog;
 pub mod config;
 pub mod management;
 pub mod parity;
 pub mod quota;
+pub mod restore;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
@@ -24,11 +27,15 @@ use crate::abi::{
     METHOD_PLUGIN_REGISTER, METHOD_PLUGIN_SHUTDOWN, METHOD_REQUEST_COMPLETE,
     METHOD_REQUEST_INTERCEPT_AFTER, METHOD_REQUEST_INTERCEPT_BEFORE, METHOD_REQUEST_NORMALIZE,
     METHOD_RESPONSE_INTERCEPT_AFTER, METHOD_SCHEDULER_PICK, METHOD_SESSION_BINDING_OUTCOME,
-    METHOD_USAGE_HANDLE, ManagementRequest, RequestCompletion, RequestInterceptRequest,
-    RequestTransformRequest, ResponseInterceptRequest, RpcLifecycleRequest, SchedulerPickRequest,
-    SessionBindingOutcomeEvent, UsageRecord, c_str_to_str, clear_host_api, decode_base64_opt,
-    err_envelope_bytes, free_buffer, has_host_api, host_log, install_host_api, ok_envelope_bytes,
-    write_buffer,
+    METHOD_SESSION_BINDING_RESTORE_EVENT, METHOD_SESSION_BINDING_RESTORE_LOOKUP,
+    METHOD_SESSION_BINDING_RESTORE_RELEASE, METHOD_USAGE_HANDLE, ManagementRequest,
+    PayloadResponse, RequestCompletion, RequestInterceptRequest, RequestInterceptResponse,
+    RequestTransformRequest, ResponseInterceptRequest, ResponseInterceptResponse,
+    RpcLifecycleRequest, RpcRegistration, SchedulerPickRequest, SchedulerPickResponse,
+    SessionBindingOutcomeEvent, SessionBindingRestoreEvent, SessionBindingRestoreLookupRequest,
+    SessionBindingRestoreLookupResponse, SessionBindingRestoreReleaseEvent, UsageRecord,
+    c_str_to_str, clear_host_api_v1_if_active, decode_base64_opt, err_envelope_bytes, free_buffer,
+    has_host_api, host_log, install_host_api, ok_envelope_bytes, write_buffer,
 };
 use crate::advisor::{
     AdvisorState, AuthIsolationProfile, CachedAuthFileMeta, build_profile_map,
@@ -39,6 +46,7 @@ use crate::catalog::ThinkingCatalogCache;
 use crate::config::{
     PLUGIN_NAME, PLUGIN_VERSION, PluginConfig, build_registration, negotiate_schema_version,
 };
+use crate::restore::SessionRestoreStore;
 
 const EMPTY_OK_ENVELOPE: &[u8] = br#"{"ok":true,"result":{}}"#;
 const COLD_START_REFRESH_WAIT: Duration = Duration::from_millis(2_000);
@@ -86,6 +94,7 @@ pub struct PluginRuntime {
     negotiated_schema: AtomicU32,
     isolation_refresh: (Mutex<RefreshCoordinator>, Condvar),
     advisor: Mutex<AdvisorState>,
+    restore: Mutex<SessionRestoreStore>,
     thinking_catalog: ThinkingCatalogCache,
 }
 
@@ -96,6 +105,7 @@ impl Default for PluginRuntime {
             negotiated_schema: AtomicU32::new(0),
             isolation_refresh: (Mutex::new(RefreshCoordinator::default()), Condvar::new()),
             advisor: Mutex::new(AdvisorState::default()),
+            restore: Mutex::new(SessionRestoreStore::default()),
             thinking_catalog: ThinkingCatalogCache::default(),
         }
     }
@@ -125,6 +135,210 @@ impl PluginRuntime {
             Ok(mut guard) => f(&mut guard),
             Err(poisoned) => f(&mut poisoned.into_inner()),
         }
+    }
+
+    pub fn with_restore<R>(&self, f: impl FnOnce(&mut SessionRestoreStore) -> R) -> R {
+        match self.restore.lock() {
+            Ok(mut guard) => f(&mut guard),
+            Err(poisoned) => f(&mut poisoned.into_inner()),
+        }
+    }
+
+    pub(crate) fn handle_register(
+        &self,
+        method: &str,
+        config_yaml: &[u8],
+        host_schema_version: u32,
+    ) -> Result<RpcRegistration, String> {
+        let parsed = PluginConfig::from_yaml_bytes(config_yaml)?;
+        let effective_schema = negotiate_schema_version(host_schema_version);
+        let log_fields = json!({
+            "abi_version": crate::abi::active_abi_version(),
+            "effective_schema": effective_schema,
+            "inject_thinking_metadata": parsed.inject_thinking_metadata,
+            "normalize_gemini_web_search": parsed.normalize_gemini_web_search,
+            "prefer_isolated_proxy_auths": parsed.prefer_isolated_proxy_auths,
+            "block_unproxied_antigravity_auths": parsed.block_unproxied_antigravity_auths,
+            "sticky_session_scheduler": parsed.sticky_session_scheduler,
+            "sticky_session_ttl_sec": parsed.sticky_session_ttl_sec,
+            "sticky_session_subagents": parsed.sticky_session_subagents,
+            "sticky_max_failover_hops": parsed.sticky_max_failover_hops,
+            "share_quota_bucket_cooldown": parsed.share_quota_bucket_cooldown,
+            "session_restore_enabled": !parsed.sticky_session_scheduler && effective_schema >= 16,
+        });
+        let registration = build_registration(host_schema_version, &parsed);
+
+        // Publish config before updating advisor/restore state so concurrent picks immediately see
+        // the new mode and never repopulate cleared sticky/correlation/restore maps across the toggle.
+        self.set_config(parsed);
+        let active_cfg = self.config_snapshot();
+        self.with_advisor(|advisor| {
+            advisor.sync_sticky_config(&active_cfg);
+            advisor.sync_quota_config(&active_cfg);
+            advisor.invalidate_isolation_cache();
+        });
+        self.with_restore(|restore| restore.configure(&active_cfg, effective_schema));
+        {
+            let mut guard = self
+                .isolation_refresh
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.last_unknown_refresh_at = None;
+        }
+        self.negotiated_schema
+            .store(effective_schema, Ordering::Release);
+        self.thinking_catalog().invalidate();
+
+        host_log(
+            "info",
+            &format!(
+                "{PLUGIN_NAME} v{PLUGIN_VERSION} ready ({method}, abi=v{}, host_schema={host_schema_version}, effective_schema={effective_schema})",
+                crate::abi::active_abi_version()
+            ),
+            Some(log_fields),
+        );
+        Ok(registration)
+    }
+
+    pub(crate) fn handle_request_normalize(
+        &self,
+        from_format: &str,
+        to_format: &str,
+        model: &str,
+        raw_body: &[u8],
+    ) -> Option<PayloadResponse> {
+        let cfg = self.config_snapshot();
+        let resp = parity::normalize_antigravity_request_raw(
+            from_format,
+            to_format,
+            model,
+            raw_body,
+            &cfg,
+        )?;
+        self.with_advisor(|advisor| {
+            advisor.total_web_search_normalized =
+                advisor.total_web_search_normalized.saturating_add(1);
+        });
+        Some(resp)
+    }
+
+    pub(crate) fn handle_request_intercept_before(
+        &self,
+        req: &RequestInterceptRequest,
+    ) -> RequestInterceptResponse {
+        parity::intercept_request_before(req)
+    }
+
+    pub(crate) fn handle_request_intercept_after(
+        &self,
+        req: &RequestInterceptRequest,
+    ) -> Option<RequestInterceptResponse> {
+        let cfg = self.config_snapshot();
+        if (cfg.block_unproxied_antigravity_auths || cfg.block_shared_proxy_antigravity_auths)
+            && (req.to_format.is_empty() || is_antigravity_provider(&req.to_format))
+        {
+            let selected_id = extract_selected_auth_id_ref(req.metadata.as_ref());
+            self.refresh_isolation_cache_for_auth_id(selected_id);
+            if let Some((block_resp, warn_msg)) =
+                self.with_advisor(|advisor| advisor.check_outbound_proxy_guard(req, &cfg))
+            {
+                if let Some(msg) = warn_msg {
+                    host_log("warn", &msg, None);
+                }
+                return Some(block_resp);
+            }
+        }
+        self.with_advisor(|advisor| advisor.record_request_after(req));
+        None
+    }
+
+    pub(crate) fn handle_request_complete(&self, completion: &RequestCompletion) {
+        self.with_advisor(|advisor| advisor.record_request_complete(completion));
+    }
+
+    pub(crate) fn handle_response_intercept_after(
+        &self,
+        kind: &str,
+        source_format: &str,
+        body: &[u8],
+    ) -> Option<ResponseInterceptResponse> {
+        let k = kind.trim();
+        if !k.is_empty() && !k.eq_ignore_ascii_case("model_list") {
+            return None;
+        }
+        let src_fmt = source_format.trim();
+        if !src_fmt.is_empty() && !src_fmt.eq_ignore_ascii_case("gemini") {
+            return None;
+        }
+        if k.is_empty() && !looks_like_model_list(body) {
+            return None;
+        }
+        let cfg = self.config_snapshot();
+        let (catalog, providers_by_model, host_catalog) = if cfg.inject_thinking_metadata {
+            let (cat, prov, host_cat) = self.thinking_catalog().resolve_for_model_list(&cfg, false);
+            (cat, Some(prov), Some(host_cat))
+        } else {
+            (self.thinking_catalog().snapshot(), None, None)
+        };
+        catalog::rewrite_model_list_bytes_full(
+            body,
+            &cfg,
+            &catalog,
+            providers_by_model.as_deref(),
+            host_catalog.as_deref(),
+        )
+    }
+
+    pub(crate) fn handle_scheduler_pick(&self, req: &SchedulerPickRequest) -> SchedulerPickResponse {
+        let cfg = self.config_snapshot();
+        if cfg.sticky_session_scheduler {
+            let needs_isolation = cfg.prefer_isolated_proxy_auths
+                || cfg.block_unproxied_antigravity_auths
+                || cfg.block_shared_proxy_antigravity_auths;
+            if needs_isolation && has_any_antigravity_candidate(req) {
+                self.refresh_isolation_cache_for_candidates(req.candidates.as_deref());
+            }
+            let (resp, maybe_warn) =
+                self.with_advisor(|advisor| advisor.pick_sticky_session(req, &cfg));
+            if let Some(warn_msg) = maybe_warn {
+                host_log("warn", &warn_msg, None);
+            }
+            return resp;
+        }
+        if cfg.prefer_isolated_proxy_auths && has_multiple_antigravity_candidates(req) {
+            self.refresh_isolation_cache_for_candidates(req.candidates.as_deref());
+        }
+        let (resp, maybe_warn) =
+            self.with_advisor(|advisor| advisor.pick_session_binding(req, &cfg));
+        if let Some(warn_msg) = maybe_warn {
+            host_log("warn", &warn_msg, None);
+        }
+        resp
+    }
+
+    pub(crate) fn handle_session_binding_outcome(&self, event: &SessionBindingOutcomeEvent) {
+        self.with_advisor(|advisor| advisor.observe_binding_outcome(event));
+    }
+
+    pub(crate) fn handle_session_restore_lookup(
+        &self,
+        req: &SessionBindingRestoreLookupRequest,
+    ) -> SessionBindingRestoreLookupResponse {
+        self.with_restore(|restore| restore.lookup(req))
+    }
+
+    pub(crate) fn handle_session_restore_event(&self, ev: &SessionBindingRestoreEvent) {
+        self.with_restore(|restore| restore.observe_event(ev));
+    }
+
+    pub(crate) fn handle_session_restore_release(&self, ev: &SessionBindingRestoreReleaseEvent) {
+        self.with_restore(|restore| restore.release(ev));
+    }
+
+    pub(crate) fn handle_usage(&self, record: &UsageRecord) {
+        let cfg = self.config_snapshot();
+        self.with_advisor(|advisor| advisor.record_usage(record, &cfg));
     }
 
     fn refresh_isolation_cache_for_auth_id(&self, auth_id: Option<&str>) {
@@ -296,6 +510,7 @@ impl PluginRuntime {
 
     pub fn reset_for_shutdown(&self) {
         self.with_advisor(AdvisorState::reset);
+        self.with_restore(SessionRestoreStore::reset_in_memory);
         self.thinking_catalog.reset();
         let (lock, condvar) = &self.isolation_refresh;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,8 +525,12 @@ impl PluginRuntime {
 
 static RUNTIME: OnceLock<PluginRuntime> = OnceLock::new();
 
-fn runtime() -> &'static PluginRuntime {
+pub(crate) fn runtime() -> &'static PluginRuntime {
     RUNTIME.get_or_init(PluginRuntime::default)
+}
+
+pub(crate) fn runtime_if_initialized() -> Option<&'static PluginRuntime> {
+    RUNTIME.get()
 }
 
 /// CLIProxyAPI C ABI v1 plugin initialization entry point.
@@ -409,8 +628,11 @@ unsafe extern "C" fn plugin_free(ptr: *mut c_void, len: usize) {
 
 unsafe extern "C" fn plugin_shutdown() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        clear_host_api();
-        if let Some(rt) = RUNTIME.get() {
+        let was_v2 = crate::abi::active_abi_version() == 2;
+        clear_host_api_v1_if_active();
+        if !was_v2
+            && let Some(rt) = RUNTIME.get()
+        {
             rt.reset_for_shutdown();
         }
     }));
@@ -434,56 +656,10 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                     );
                 }
             };
-            let parsed = match PluginConfig::from_yaml_bytes(&lifecycle.config_yaml) {
-                Ok(parsed) => parsed,
-                Err(err) => return err_envelope_bytes("invalid_config", &err, Some(400)),
-            };
-
-            let effective_schema = negotiate_schema_version(lifecycle.schema_version);
-            let log_fields = json!({
-                "effective_schema": effective_schema,
-                "inject_thinking_metadata": parsed.inject_thinking_metadata,
-                "normalize_gemini_web_search": parsed.normalize_gemini_web_search,
-                "prefer_isolated_proxy_auths": parsed.prefer_isolated_proxy_auths,
-                "block_unproxied_antigravity_auths": parsed.block_unproxied_antigravity_auths,
-                "sticky_session_scheduler": parsed.sticky_session_scheduler,
-                "sticky_session_ttl_sec": parsed.sticky_session_ttl_sec,
-                "sticky_session_subagents": parsed.sticky_session_subagents,
-                "sticky_max_failover_hops": parsed.sticky_max_failover_hops,
-                "share_quota_bucket_cooldown": parsed.share_quota_bucket_cooldown,
-            });
-            let registration = build_registration(lifecycle.schema_version, &parsed);
-
-            // Publish config before updating advisor state so concurrent picks immediately see
-            // the new mode and never repopulate cleared sticky/correlation maps across the toggle.
-            rt.set_config(parsed);
-            let active_cfg = rt.config_snapshot();
-            rt.with_advisor(|advisor| {
-                advisor.sync_sticky_config(&active_cfg);
-                advisor.sync_quota_config(&active_cfg);
-                advisor.invalidate_isolation_cache();
-            });
-            {
-                let mut guard = rt
-                    .isolation_refresh
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.last_unknown_refresh_at = None;
+            match rt.handle_register(method, &lifecycle.config_yaml, lifecycle.schema_version) {
+                Ok(registration) => ok_envelope_bytes(registration),
+                Err(err) => err_envelope_bytes("invalid_config", &err, Some(400)),
             }
-            rt.negotiated_schema
-                .store(effective_schema, Ordering::Release);
-            rt.thinking_catalog().invalidate();
-
-            host_log(
-                "info",
-                &format!(
-                    "{PLUGIN_NAME} v{PLUGIN_VERSION} ready ({method}, host_schema={}, effective_schema={effective_schema})",
-                    lifecycle.schema_version
-                ),
-                Some(log_fields),
-            );
-            ok_envelope_bytes(registration)
         }
 
         METHOD_PLUGIN_QUIESCE => EMPTY_OK_ENVELOPE.to_vec(),
@@ -498,15 +674,18 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let cfg = rt.config_snapshot();
-            match parity::normalize_antigravity_request(&req, &cfg) {
-                Some(resp) => {
-                    rt.with_advisor(|advisor| {
-                        advisor.total_web_search_normalized =
-                            advisor.total_web_search_normalized.saturating_add(1);
-                    });
-                    ok_envelope_bytes(resp)
-                }
+            if !req.from_format.trim().eq_ignore_ascii_case("gemini")
+                || (!req.to_format.trim().is_empty()
+                    && !req.to_format.trim().eq_ignore_ascii_case("antigravity"))
+            {
+                return EMPTY_OK_ENVELOPE.to_vec();
+            }
+            let Some(raw_body) = decode_base64_opt(req.body_b64.as_deref()) else {
+                return EMPTY_OK_ENVELOPE.to_vec();
+            };
+            match rt.handle_request_normalize(&req.from_format, &req.to_format, &req.model, &raw_body)
+            {
+                Some(resp) => ok_envelope_bytes(resp),
                 None => EMPTY_OK_ENVELOPE.to_vec(),
             }
         }
@@ -516,7 +695,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let resp = parity::intercept_request_before(&req);
+            let resp = rt.handle_request_intercept_before(&req);
             if resp.headers.is_none() && resp.clear_headers.is_empty() {
                 EMPTY_OK_ENVELOPE.to_vec()
             } else {
@@ -529,23 +708,10 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let cfg = rt.config_snapshot();
-            if (cfg.block_unproxied_antigravity_auths || cfg.block_shared_proxy_antigravity_auths)
-                && (req.to_format.is_empty() || is_antigravity_provider(&req.to_format))
-            {
-                let selected_id = extract_selected_auth_id_ref(req.metadata.as_ref());
-                rt.refresh_isolation_cache_for_auth_id(selected_id);
-                if let Some((block_resp, warn_msg)) =
-                    rt.with_advisor(|advisor| advisor.check_outbound_proxy_guard(&req, &cfg))
-                {
-                    if let Some(msg) = warn_msg {
-                        host_log("warn", &msg, None);
-                    }
-                    return ok_envelope_bytes(block_resp);
-                }
+            match rt.handle_request_intercept_after(&req) {
+                Some(block_resp) => ok_envelope_bytes(block_resp),
+                None => EMPTY_OK_ENVELOPE.to_vec(),
             }
-            rt.with_advisor(|advisor| advisor.record_request_after(&req));
-            EMPTY_OK_ENVELOPE.to_vec()
         }
 
         METHOD_REQUEST_COMPLETE => {
@@ -553,7 +719,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            rt.with_advisor(|advisor| advisor.record_request_complete(&completion));
+            rt.handle_request_complete(&completion);
             EMPTY_OK_ENVELOPE.to_vec()
         }
 
@@ -574,22 +740,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             let Some(body) = decode_base64_opt(req.body_b64.as_deref()) else {
                 return EMPTY_OK_ENVELOPE.to_vec();
             };
-            if kind.is_empty() && !looks_like_model_list(&body) {
-                return EMPTY_OK_ENVELOPE.to_vec();
-            }
-            let cfg = rt.config_snapshot();
-            let (catalog, providers_by_model) = if cfg.inject_thinking_metadata {
-                let (cat, prov) = rt.thinking_catalog().resolve_for_model_list(&cfg, false);
-                (cat, Some(prov))
-            } else {
-                (rt.thinking_catalog().snapshot(), None)
-            };
-            match catalog::rewrite_model_list_bytes_with_catalog(
-                &body,
-                &cfg,
-                &catalog,
-                providers_by_model.as_deref(),
-            ) {
+            match rt.handle_response_intercept_after(kind, src_fmt, &body) {
                 Some(resp) => ok_envelope_bytes(resp),
                 None => EMPTY_OK_ENVELOPE.to_vec(),
             }
@@ -600,30 +751,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let cfg = rt.config_snapshot();
-            if cfg.sticky_session_scheduler {
-                let needs_isolation = cfg.prefer_isolated_proxy_auths
-                    || cfg.block_unproxied_antigravity_auths
-                    || cfg.block_shared_proxy_antigravity_auths;
-                if needs_isolation && has_any_antigravity_candidate(&req) {
-                    rt.refresh_isolation_cache_for_candidates(req.candidates.as_deref());
-                }
-                let (resp, maybe_warn) =
-                    rt.with_advisor(|advisor| advisor.pick_sticky_session(&req, &cfg));
-                if let Some(warn_msg) = maybe_warn {
-                    host_log("warn", &warn_msg, None);
-                }
-                return ok_envelope_bytes(resp);
-            }
-            if cfg.prefer_isolated_proxy_auths && has_multiple_antigravity_candidates(&req) {
-                rt.refresh_isolation_cache_for_candidates(req.candidates.as_deref());
-            }
-            let (resp, maybe_warn) =
-                rt.with_advisor(|advisor| advisor.pick_session_binding(&req, &cfg));
-            if let Some(warn_msg) = maybe_warn {
-                host_log("warn", &warn_msg, None);
-            }
-            ok_envelope_bytes(resp)
+            ok_envelope_bytes(rt.handle_scheduler_pick(&req))
         }
 
         METHOD_SESSION_BINDING_OUTCOME => {
@@ -631,7 +759,33 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            rt.with_advisor(|advisor| advisor.observe_binding_outcome(&event));
+            rt.handle_session_binding_outcome(&event);
+            EMPTY_OK_ENVELOPE.to_vec()
+        }
+
+        METHOD_SESSION_BINDING_RESTORE_LOOKUP => {
+            let req: SessionBindingRestoreLookupRequest = match decode_or_default(request) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            ok_envelope_bytes(rt.handle_session_restore_lookup(&req))
+        }
+
+        METHOD_SESSION_BINDING_RESTORE_EVENT => {
+            let ev: SessionBindingRestoreEvent = match decode_or_default(request) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            rt.handle_session_restore_event(&ev);
+            EMPTY_OK_ENVELOPE.to_vec()
+        }
+
+        METHOD_SESSION_BINDING_RESTORE_RELEASE => {
+            let ev: SessionBindingRestoreReleaseEvent = match decode_or_default(request) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            rt.handle_session_restore_release(&ev);
             EMPTY_OK_ENVELOPE.to_vec()
         }
 
@@ -640,8 +794,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            let cfg = rt.config_snapshot();
-            rt.with_advisor(|advisor| advisor.record_usage(&record, &cfg));
+            rt.handle_usage(&record);
             EMPTY_OK_ENVELOPE.to_vec()
         }
 

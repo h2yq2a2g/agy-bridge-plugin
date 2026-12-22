@@ -86,13 +86,35 @@ pub fn normalize_antigravity_request(
     }
 
     let body = decode_base64_opt(req.body_b64.as_deref())?;
+    normalize_antigravity_request_raw(&req.from_format, &req.to_format, &req.model, &body, cfg)
+}
+
+/// Raw-byte entry point shared by ABI v2 (`SegmentRef`) and ABI v1 (`request.normalize`).
+pub fn normalize_antigravity_request_raw(
+    from_format: &str,
+    to_format: &str,
+    model: &str,
+    body: &[u8],
+    cfg: &PluginConfig,
+) -> Option<PayloadResponse> {
+    if !cfg.normalize_gemini_web_search {
+        return None;
+    }
+    if !from_format.eq_ignore_ascii_case("gemini")
+        || !to_format.eq_ignore_ascii_case("antigravity")
+    {
+        return None;
+    }
+    if model.to_ascii_lowercase().contains("image") {
+        return None;
+    }
     let mentions_search =
-        contains_bytes(&body, b"googleSearch") || contains_bytes(&body, b"google_search");
+        contains_bytes(body, b"googleSearch") || contains_bytes(body, b"google_search");
     if !mentions_search {
         return None;
     }
 
-    let mut root: Value = serde_json::from_slice(&body).ok()?;
+    let mut root: Value = serde_json::from_slice(body).ok()?;
     let root_obj = root.as_object_mut()?;
 
     // Respect any explicit top-level `requestType` / `request_type`.

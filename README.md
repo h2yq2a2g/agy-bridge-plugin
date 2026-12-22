@@ -1,6 +1,6 @@
 # agy-bridge-plugin
 
-Lean native **CLIProxyAPI (v8.1.29+, Plugin Schema v15)** dynamic-library plugin written in Rust, designed as the companion backend optimizer for [**agy-bridge**](https://github.com/h2yq2a2g/agy-bridge).
+Lean native **CLIProxyAPI (v8.1.36+, Dual ABI v1/v2, Plugin Schema v16)** dynamic-library plugin written in Rust, designed as the companion backend optimizer for [**agy-bridge**](https://github.com/h2yq2a2g/agy-bridge).
 
 ## What This Plugin Does
 
@@ -19,9 +19,13 @@ Lean native **CLIProxyAPI (v8.1.29+, Plugin Schema v15)** dynamic-library plugin
    - Both modes strictly tier dedicated isolated proxies above shared/missing/invalid proxies, spread new sessions across credentials (`session_spread_window_sec`), respect soft concurrency (`max_in_flight_per_auth`), penalize recent `401`/`403`/`407`/`429`/`5xx` failures, normalize `X-Conversation-Id` → `X-Session-Id`, clear self-referential `X-Parent-Session-Id`, and strip `X-Agy-Bridge*` headers before credential selection.
 
 4. **Lightweight `/v1beta/models` Thinking & Effort Levels Parity (`response.intercept_after`)**
-   - Injects Google Gemini's `thinking` boolean, exact `supportedThinkingLevels` / `defaultThinkingLevel` (sourced live from CPA's `models.json` + `devin_models.json` via `host.http.do` with a 3-hour cache and an embedded offline snapshot, intersected across active providers via `host.auth.models`, and converting budget-only models like Gemini 2.5 / Claude 4.5 using CPA's budget-clamping rules), and missing `supportedGenerationMethods` on `/v1beta/models`.
+   - Dynamically prioritizes CPA's live `host.model.catalog` callback (`v8.1.36+`), automatically inherits `thinking: true` from confirmed base models across effort/`-tiered` variants (e.g. `gemini-helium` → `gemini-helium-xhigh`, no hardcoded model names), and falls back to CPA's `models.json` + embedded snapshot for older hosts.
+   - Injects Google Gemini's `thinking` boolean, exact `supportedThinkingLevels` / `defaultThinkingLevel` (intersected across active providers via `host.auth.models`), and missing `supportedGenerationMethods` on `/v1beta/models`.
    - Models without thinking support in CPA's catalog (or unlisted custom models) never receive `supportedThinkingLevels`.
-   - **Zero SSE stream overhead:** `response_stream_interceptor` is intentionally not registered (CPA `v8.1.29` natively restores `cpaUsageMetadata` → `usageMetadata` and preserves `modelVersion`), and non-model-list execution responses skip base64 decoding immediately.
+   - **Dual Native ABI v1/v2 & Zero SSE stream overhead:** Exports both `cliproxy_plugin_init_v2` (Protobuf + raw `SegmentRef` payloads, zero Base64) and `cliproxy_plugin_init` (ABI v1 JSON fallback for older hosts). `response_stream_interceptor` is intentionally not registered.
+
+5. **Schema v16 Session Binding Restore (`session_binding_restorer`)**
+   - Opts in automatically when `sticky_session_scheduler: false` and host supports Schema v16 (`session_binding.restore.{lookup,event,release}`), keeping opaque hints in RAM or persisting atomically when `session_restore_state_path` is set.
 
 5. **Read-Only Fleet Isolation Audit (`GET /v0/management/agy-bridge/status`)**
    - Incremental `(path, size, modtime)` cache avoids redundant `host.auth.get` RPCs across 500+ account fleets (pass `?refresh=1` to force a rescan).
@@ -68,6 +72,7 @@ plugins:
       sticky_session_subagents: false
       sticky_max_failover_hops: 0
       share_quota_bucket_cooldown: true
+      session_restore_state_path: ""
 ```
 
 ### 3. Audit Isolation Status

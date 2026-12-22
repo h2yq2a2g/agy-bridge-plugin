@@ -1,4 +1,4 @@
-//! Plugin configuration, YAML parsing, and Schema v15 metadata declaration.
+//! Plugin configuration, YAML parsing, and Schema v16 metadata declaration.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -71,6 +71,11 @@ pub struct PluginConfig {
     /// `RATE_LIMIT_EXCEEDED` resets) across model variants that share the same quota bucket
     /// in RAM, avoiding repeated 429 probes with zero extra outbound RPCs.
     pub share_quota_bucket_cooldown: bool,
+
+    /// Optional local JSON file path for persisting Schema v16 `session_binding_restorer`
+    /// opaque session hints across CLIProxyAPI restarts (used when `sticky_session_scheduler`
+    /// is `false`). Leave empty to keep restore hints in memory only.
+    pub session_restore_state_path: String,
 }
 
 impl Default for PluginConfig {
@@ -90,6 +95,7 @@ impl Default for PluginConfig {
             sticky_session_subagents: false,
             sticky_max_failover_hops: 0,
             share_quota_bucket_cooldown: true,
+            session_restore_state_path: String::new(),
         }
     }
 }
@@ -111,6 +117,7 @@ impl PluginConfig {
             parsed.max_in_flight_per_auth = 1;
         }
         parsed.thinking_catalog_url = parsed.thinking_catalog_url.trim().to_string();
+        parsed.session_restore_state_path = parsed.session_restore_state_path.trim().to_string();
         if parsed.thinking_catalog_refresh_sec == 0 {
             parsed.thinking_catalog_refresh_sec = 10_800;
         } else if parsed.thinking_catalog_refresh_sec < 60 {
@@ -246,6 +253,13 @@ pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRe
                     enum_values: Vec::new(),
                     description: "Passively share Antigravity 429 QUOTA_EXHAUSTED cooldowns across model variants in the same quota bucket (e.g. gemini-4-hydrogen & gemini-helium, effort suffixes) in RAM with zero extra Google probes.".to_string(),
                 },
+                ConfigField {
+                    name: "session_restore_state_path".to_string(),
+                    field_type: "string".to_string(),
+                    default: Some(json!("")),
+                    enum_values: Vec::new(),
+                    description: "Optional JSON file path to persist Schema v16 native session-affinity restore hints across restarts (only active when sticky_session_scheduler is false; empty = RAM only).".to_string(),
+                },
             ],
         },
         capabilities: RpcCapabilities {
@@ -259,6 +273,7 @@ pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRe
             response_interceptor_omit_request_bodies: effective_schema >= 13,
             session_binding_advisor: !use_sticky_scheduler && effective_schema >= 14,
             session_binding_outcome_observer: !use_sticky_scheduler && effective_schema >= 15,
+            session_binding_restorer: !use_sticky_scheduler && effective_schema >= 16,
             usage_plugin: true,
             management_api: true,
         },

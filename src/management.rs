@@ -88,6 +88,7 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
         let _ = rt.thinking_catalog().resolve_for_model_list(&cfg, true);
     }
     let thinking_catalog_status = rt.thinking_catalog().status_json();
+    let restore_status = rt.with_restore(|r| r.status_json());
 
     let (
         mut profiles,
@@ -242,18 +243,21 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
         "disabled"
     };
     let pretty = profiles.len() <= 50;
+    let restorer_active = restore_status["enabled"].as_bool().unwrap_or(false);
     json_response(
         200,
         &json!({
             "plugin": {
                 "name": PLUGIN_NAME,
                 "version": PLUGIN_VERSION,
+                "abi_version": crate::abi::active_abi_version(),
                 "schema_version": effective_schema,
                 "max_schema_version": crate::abi::SCHEMA_VERSION,
                 "scheduler_mode": scheduler_mode,
                 "sticky_session_scheduler_active": cfg.sticky_session_scheduler,
                 "session_binding_advisor_active": !cfg.sticky_session_scheduler && effective_schema >= 14,
                 "session_binding_outcome_observer_active": !cfg.sticky_session_scheduler && effective_schema >= 15,
+                "session_binding_restorer_active": restorer_active,
                 "audit_source": "disk_json_metadata",
                 "audit_note": "Isolation audit reads on-disk auth JSON metadata via host.auth.get. Always restart CLIProxyAPI after bulk-editing proxy_url on disk so in-memory auth.ProxyURL matches.",
             },
@@ -287,6 +291,7 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "avoided": quota_snapshot.avoided,
                 "cleared": quota_snapshot.cleared,
             },
+            "session_restore": restore_status,
             "summary": {
                 "total_credentials": profiles.len(),
                 "antigravity_isolated": isolated_count,

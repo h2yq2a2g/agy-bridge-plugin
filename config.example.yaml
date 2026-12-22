@@ -98,3 +98,7 @@ plugins:
       # Passively share Antigravity 429 QUOTA_EXHAUSTED cooldowns (and >= 5m RATE_LIMIT_EXCEEDED resets)
       # across model variants sharing the same quota bucket in RAM (zero extra probes to Google).
       share_quota_bucket_cooldown: true
+
+      # Optional JSON file path to persist Schema v16 native session-affinity restore hints across restarts
+      # (only active when sticky_session_scheduler is false; leave empty for in-memory only).
+      session_restore_state_path: ""

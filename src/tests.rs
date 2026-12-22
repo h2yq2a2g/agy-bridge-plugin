@@ -1369,7 +1369,7 @@ fn plugin_audit_regressions_source_format_object_thinking_paren_suffixes_and_cac
         thinking_catalog_url: custom_file.to_string_lossy().into_owned(),
         ..PluginConfig::default()
     };
-    let (loaded, _) = cache.resolve_for_model_list(&cfg_file, false);
+    let (loaded, _, _) = cache.resolve_for_model_list(&cfg_file, false);
     assert!(loaded.source().starts_with("file:"));
     assert_eq!(
         loaded.lookup("custom-local-test", None),
@@ -1392,7 +1392,7 @@ fn plugin_audit_regressions_source_format_object_thinking_paren_suffixes_and_cac
         thinking_catalog_url: "disabled".to_string(),
         ..PluginConfig::default()
     };
-    let (reverted, _) = cache.resolve_for_model_list(&cfg_disabled, false);
+    let (reverted, _, _) = cache.resolve_for_model_list(&cfg_disabled, false);
     assert_eq!(reverted.source(), "embedded");
     assert_eq!(reverted.lookup("custom-local-test", None), ThinkingLookup::Unknown);
 
@@ -3119,4 +3119,603 @@ fn quota_bucket_mixed_provider_bypass_and_advisor_mode_and_expiry() {
     assert_eq!(adv_no_tier0["result"]["Handled"], true);
     assert_eq!(adv_no_tier0["result"]["AuthID"], "ag-2");
     assert_eq!(adv_no_tier0["result"]["ExcludeCandidates"], json!(["ag-blocked"]));
+}
+
+#[test]
+fn dynamic_host_catalog_and_base_inheritance_fix_helium_and_future_models_without_hardcoding() {
+    use crate::abi::HostModelCatalogEntry;
+    use crate::catalog::{HostCatalogSnapshot, ThinkingCatalog, rewrite_model_list_bytes_full};
+
+    let host_cat = HostCatalogSnapshot::from_entries(&[
+        HostModelCatalogEntry {
+            id: "gemini-helium".to_string(),
+            thinking: Some(crate::abi::HostModelCatalogThinking {
+                levels: vec![
+                    "minimal".to_string(),
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string(),
+                ],
+                ..Default::default()
+            }),
+            providers: vec!["antigravity".to_string()],
+        },
+        HostModelCatalogEntry {
+            id: "gemini-helium-xhigh".to_string(),
+            thinking: None,
+            providers: vec!["antigravity".to_string()],
+        },
+        HostModelCatalogEntry {
+            id: "gemini-future-codename".to_string(),
+            thinking: Some(crate::abi::HostModelCatalogThinking {
+                dynamic_allowed: true,
+                ..Default::default()
+            }),
+            providers: vec!["antigravity".to_string()],
+        },
+        HostModelCatalogEntry {
+            id: "paper-volcano-eap".to_string(),
+            thinking: None,
+            providers: vec!["antigravity".to_string()],
+        },
+        HostModelCatalogEntry {
+            id: "claude-brand-new-9".to_string(),
+            thinking: Some(crate::abi::HostModelCatalogThinking {
+                levels: vec!["low".to_string(), "high".to_string()],
+                ..Default::default()
+            }),
+            providers: vec!["claude".to_string()],
+        },
+    ]);
+
+    let empty_models_cat = ThinkingCatalog::from_json_slices(
+        br#"{"gemini":[{"id":"placeholder-only"}]}"#,
+        None,
+        "test".to_string(),
+    )
+    .expect("parse");
+
+    let input = json!({
+        "models": [
+            { "name": "models/gemini-helium", "thinking": true },
+            { "name": "models/gemini-helium-xhigh", "thinking": false },
+            { "name": "models/gemini-helium-tiered-high", "thinking": false },
+            { "name": "models/gemini-future-codename-low", "thinking": false },
+            { "name": "models/gemini-future-codename(none)", "thinking": true },
+            { "name": "models/claude-brand-new-9" },
+            { "name": "models/paper-volcano-eap", "thinking": false },
+            { "name": "models/gemini-pro-orchestrator-neon", "thinking": false }
+        ]
+    });
+
+    let resp = rewrite_model_list_bytes_full(
+        &serde_json::to_vec(&input).expect("encode"),
+        &PluginConfig::default(),
+        &empty_models_cat,
+        None,
+        Some(&host_cat),
+    )
+    .expect("must rewrite");
+    let parsed: Value =
+        serde_json::from_slice(resp.body.as_deref().expect("body")).expect("json");
+    let models = parsed["models"].as_array().expect("models");
+
+    assert_eq!(models[0]["thinking"], true);
+    assert_eq!(
+        models[0]["supportedThinkingLevels"],
+        json!(["minimal", "low", "medium", "high", "xhigh"])
+    );
+    assert_eq!(models[0]["defaultThinkingLevel"], "medium");
+    assert_eq!(models[1]["thinking"], true);
+    assert!(models[1].get("supportedThinkingLevels").is_none());
+    assert_eq!(models[2]["thinking"], true);
+    assert!(models[2].get("supportedThinkingLevels").is_none());
+    assert_eq!(models[3]["thinking"], true);
+    assert_eq!(models[4]["thinking"], false);
+    assert_eq!(models[5]["thinking"], true);
+    assert_eq!(models[5]["supportedThinkingLevels"], json!(["low", "high"]));
+    assert_eq!(models[5]["defaultThinkingLevel"], "high");
+    assert_eq!(models[6]["thinking"], false);
+    assert_eq!(models[7]["thinking"], false);
+
+    // Older CPA host without `host.model.catalog`: dynamic base inheritance from response list.
+    let list_only = json!({
+        "models": [
+            { "name": "models/gemini-helium", "thinking": true, "supportedThinkingLevels": ["low", "high"] },
+            { "name": "models/gemini-helium-xhigh", "thinking": false }
+        ]
+    });
+    let resp_list = rewrite_model_list_bytes_full(
+        &serde_json::to_vec(&list_only).expect("encode"),
+        &PluginConfig::default(),
+        &empty_models_cat,
+        None,
+        None,
+    )
+    .expect("must inherit from list");
+    let parsed_list: Value =
+        serde_json::from_slice(resp_list.body.as_deref().expect("body")).expect("json");
+    assert_eq!(parsed_list["models"][1]["thinking"], true);
+}
+
+#[test]
+fn schema_v16_session_binding_restorer_persists_respects_sequence_and_disables_in_sticky_mode() {
+    use crate::abi::{
+        METHOD_PLUGIN_RECONFIGURE, METHOD_SESSION_BINDING_RESTORE_EVENT,
+        METHOD_SESSION_BINDING_RESTORE_LOOKUP, METHOD_SESSION_BINDING_RESTORE_RELEASE,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("agy-restore-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let state_path = tmp_dir.join("session-restore.json");
+    let yaml = format!(
+        "sticky_session_scheduler: false\nsession_restore_state_path: \"{}\"\n",
+        state_path.to_string_lossy().replace('\\', "\\\\")
+    );
+
+    let rt = PluginRuntime::default();
+    let reg_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(yaml.as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(reg_env["result"]["schema_version"], 16);
+    assert_eq!(
+        reg_env["result"]["capabilities"]["session_binding_restorer"],
+        true
+    );
+
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_SESSION_BINDING_RESTORE_EVENT,
+        &serde_json::to_vec(&json!({
+            "kind": "committed",
+            "binding_key": "bk-1",
+            "session_key": "sk-1",
+            "alias_session_keys": ["ak-1"],
+            "provider": "antigravity",
+            "model": "gemini-helium-xhigh",
+            "auth_id": "ag-1",
+            "observed_at": "2026-12-22T10:00:00Z",
+            "expires_at": "2099-12-22T12:00:00Z",
+            "committed": true,
+            "sequence": 10
+        }))
+        .expect("encode"),
+    );
+    assert!(state_path.exists());
+
+    let rt2 = PluginRuntime::default();
+    let _ = dispatch_with_runtime(
+        &rt2,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(yaml.as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    let lookup_env = decode_envelope(&dispatch_with_runtime(
+        &rt2,
+        METHOD_SESSION_BINDING_RESTORE_LOOKUP,
+        &serde_json::to_vec(&json!({
+            "binding_key": "bk-1",
+            "session_key": "sk-1",
+            "provider": "antigravity",
+            "model": "gemini-helium-xhigh",
+            "affinity_ttl": 5_400_000_000_000i64,
+            "host_started_at": "2026-12-22T10:05:00Z",
+            "now": "2026-12-22T10:06:00Z",
+            "candidates": [{ "ID": "ag-1", "Provider": "antigravity", "Priority": 0 }]
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(lookup_env["result"]["handled"], true);
+    assert_eq!(lookup_env["result"]["auth_id"], "ag-1");
+
+    let _ = dispatch_with_runtime(
+        &rt2,
+        METHOD_SESSION_BINDING_RESTORE_RELEASE,
+        &serde_json::to_vec(&json!({
+            "session_keys": ["ak-1"],
+            "sequence": 15
+        }))
+        .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt2,
+        METHOD_SESSION_BINDING_RESTORE_EVENT,
+        &serde_json::to_vec(&json!({
+            "kind": "committed",
+            "binding_key": "bk-1",
+            "session_key": "sk-1",
+            "provider": "antigravity",
+            "model": "gemini-helium-xhigh",
+            "auth_id": "ag-1",
+            "observed_at": "2026-12-22T10:00:00Z",
+            "expires_at": "2099-12-22T12:00:00Z",
+            "committed": true,
+            "sequence": 12
+        }))
+        .expect("encode"),
+    );
+    let after_rel = decode_envelope(&dispatch_with_runtime(
+        &rt2,
+        METHOD_SESSION_BINDING_RESTORE_LOOKUP,
+        &serde_json::to_vec(&json!({
+            "binding_key": "bk-1",
+            "session_key": "sk-1",
+            "provider": "antigravity",
+            "candidates": [{ "ID": "ag-1", "Provider": "antigravity", "Priority": 0 }]
+        }))
+        .expect("encode"),
+    ));
+    assert!(
+        after_rel["result"].get("handled").is_none(),
+        "expected released entry to stay empty, got: {after_rel}"
+    );
+
+    let sticky_env = decode_envelope(&dispatch_with_runtime(
+        &rt2,
+        METHOD_PLUGIN_RECONFIGURE,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(b"sticky_session_scheduler: true\n"),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(sticky_env["result"]["capabilities"]["scheduler"], true);
+    assert!(
+        sticky_env["result"]["capabilities"]
+            .get("session_binding_restorer")
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn abi_v2_protobuf_segment_transport_and_go_time_codec_roundtrip() {
+    use crate::abi_v2::{
+        CPA_V2_REQUEST, CpaFrameV2, CpaViewV2, decode_go_time_binary, dispatch_v2_message,
+        encode_go_time_binary_v1,
+    };
+    use crate::abi_v2_contract::{self as pb, PluginMethod, value::Kind};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let ts = UNIX_EPOCH + Duration::new(1_797_958_158, 123_456_789);
+    let encoded = encode_go_time_binary_v1(ts);
+    assert_eq!(encoded.len(), 15);
+    assert_eq!(decode_go_time_binary(&encoded), Some(ts));
+
+    let rt = PluginRuntime::default();
+    let empty_frame = CpaFrameV2 {
+        size: std::mem::size_of::<CpaFrameV2>() as u32,
+        kind: CPA_V2_REQUEST,
+        flags: 0,
+        count: 0,
+        metadata: CpaViewV2::from_slice(&[]),
+        segments: std::ptr::null(),
+    };
+
+    let cfg_yaml = b"sticky_session_scheduler: true\nshare_quota_bucket_cooldown: true\n";
+    let views = [CpaViewV2::from_slice(cfg_yaml)];
+    let reg_frame = CpaFrameV2 {
+        size: std::mem::size_of::<CpaFrameV2>() as u32,
+        kind: CPA_V2_REQUEST,
+        flags: 0,
+        count: 1,
+        metadata: CpaViewV2::from_slice(&[]),
+        segments: views.as_ptr(),
+    };
+    let reg_msg = pb::Message {
+        fields: Some(pb::Record {
+            fields: vec![
+                pb::Field {
+                    name: "config_yaml".to_string(),
+                    value: pb::Value {
+                        kind: Some(Kind::Segment(pb::SegmentRef {
+                            index: 0,
+                            offset: 0,
+                            length: cfg_yaml.len() as u64,
+                        })),
+                    },
+                },
+                pb::Field {
+                    name: "schema_version".to_string(),
+                    value: pb::Value {
+                        kind: Some(Kind::Unsigned(16)),
+                    },
+                },
+            ],
+        }),
+        ..Default::default()
+    };
+    let (reg_out, _) =
+        dispatch_v2_message(&rt, PluginMethod::PPluginRegister, &reg_msg, &reg_frame)
+            .expect("v2 register");
+    assert!(reg_out.fields.is_some());
+    assert_eq!(rt.negotiated_schema(), 16);
+    assert!(rt.config_snapshot().sticky_session_scheduler);
+
+    let models_raw = serde_json::to_vec(&json!({
+        "models": [
+            { "name": "models/gemini-helium", "thinking": true },
+            { "name": "models/gemini-helium-xhigh", "thinking": false }
+        ]
+    }))
+    .expect("encode");
+    let m_views = [CpaViewV2::from_slice(&models_raw)];
+    let m_frame = CpaFrameV2 {
+        size: std::mem::size_of::<CpaFrameV2>() as u32,
+        kind: CPA_V2_REQUEST,
+        flags: 0,
+        count: 1,
+        metadata: CpaViewV2::from_slice(&[]),
+        segments: m_views.as_ptr(),
+    };
+    let resp_msg = pb::Message {
+        fields: Some(pb::Record {
+            fields: vec![
+                pb::Field {
+                    name: "Kind".to_string(),
+                    value: pb::Value {
+                        kind: Some(Kind::Text("model_list".to_string())),
+                    },
+                },
+                pb::Field {
+                    name: "SourceFormat".to_string(),
+                    value: pb::Value {
+                        kind: Some(Kind::Text("gemini".to_string())),
+                    },
+                },
+                pb::Field {
+                    name: "Body".to_string(),
+                    value: pb::Value {
+                        kind: Some(Kind::Segment(pb::SegmentRef {
+                            index: 0,
+                            offset: 0,
+                            length: models_raw.len() as u64,
+                        })),
+                    },
+                },
+            ],
+        }),
+        ..Default::default()
+    };
+    let (_, segs) = dispatch_v2_message(
+        &rt,
+        PluginMethod::PResponseInterceptAfter,
+        &resp_msg,
+        &m_frame,
+    )
+    .expect("v2 response intercept");
+    assert_eq!(segs.len(), 1);
+    let rewritten: Value = serde_json::from_slice(&segs[0]).expect("json");
+    assert_eq!(rewritten["models"][1]["thinking"], true);
+
+    let mgmt_msg = pb::Message {
+        fields: Some(pb::Record {
+            fields: vec![
+                pb::Field {
+                    name: "Method".to_string(),
+                    value: pb::Value {
+                        kind: Some(Kind::Text("GET".to_string())),
+                    },
+                },
+                pb::Field {
+                    name: "Path".to_string(),
+                    value: pb::Value {
+                        kind: Some(Kind::Text("/v0/management/agy-bridge/status".to_string())),
+                    },
+                },
+            ],
+        }),
+        ..Default::default()
+    };
+    let (_, mgmt_segs) =
+        dispatch_v2_message(&rt, PluginMethod::PManagementHandle, &mgmt_msg, &empty_frame)
+            .expect("v2 management status");
+    assert_eq!(mgmt_segs.len(), 1);
+    let status: Value = serde_json::from_slice(&mgmt_segs[0]).expect("status json");
+    assert_eq!(status["plugin"]["version"], "0.4.0");
+    assert_eq!(status["plugin"]["schema_version"], 16);
+    assert!(status.get("session_restore").is_some());
+    assert!(status["thinking_catalog"].get("host_catalog").is_some());
+
+    // 5. ABI v2 `host.auth.get` decodes raw `json.RawMessage` `Kind::Segment` into structured JSON object
+    //    (preventing `doc.get("proxy_url")` from seeing a `Value::String` and misclassifying auths as missing_proxy!).
+    unsafe extern "system" fn mock_host_call_v2(
+        _instance: u64,
+        method: u32,
+        _frame: *const CpaFrameV2,
+        reply: crate::abi_v2::CpaReplyV2,
+        ticket: u64,
+    ) -> i32 {
+        use prost::Message as _;
+        if method == crate::abi_v2_contract::HostMethod::HAuthGet as u32 {
+            let raw_json = br#"{"proxy_url":"socks5://u1:pw@1.2.3.4:1080","user_agent":""}"#;
+            let views = [CpaViewV2::from_slice(raw_json)];
+            let msg = pb::Message {
+                fields: Some(pb::Record {
+                    fields: vec![
+                        pb::Field {
+                            name: "auth_index".to_string(),
+                            value: pb::Value {
+                                kind: Some(Kind::Text("idx-1".to_string())),
+                            },
+                        },
+                        pb::Field {
+                            name: "json".to_string(),
+                            value: pb::Value {
+                                kind: Some(Kind::Segment(pb::SegmentRef {
+                                    index: 0,
+                                    offset: 0,
+                                    length: raw_json.len() as u64,
+                                })),
+                            },
+                        },
+                    ],
+                }),
+                ..Default::default()
+            };
+            let meta = msg.encode_to_vec();
+            let out_frame = CpaFrameV2 {
+                size: std::mem::size_of::<CpaFrameV2>() as u32,
+                kind: crate::abi_v2::CPA_V2_RESULT,
+                flags: 0,
+                count: 1,
+                metadata: CpaViewV2::from_slice(&meta),
+                segments: views.as_ptr(),
+            };
+            return unsafe { reply(ticket, &out_frame) };
+        }
+        1
+    }
+    let auth_resp: crate::abi::HostAuthGetResponse = crate::abi_v2::host_call_v2_json(
+        crate::abi::StoredHostV2 {
+            instance: 42,
+            call: mock_host_call_v2,
+        },
+        crate::abi::METHOD_HOST_AUTH_GET,
+        &crate::abi::HostAuthGetRequest {
+            auth_index: "idx-1",
+        },
+    )
+    .expect("host.auth.get v2");
+    assert_eq!(
+        auth_resp.json.get("proxy_url").and_then(Value::as_str),
+        Some("socks5://u1:pw@1.2.3.4:1080")
+    );
+}
+
+#[test]
+fn review_regressions_no_clobber_true_and_restart_sequence_reset() {
+    use crate::abi::{
+        HostModelCatalogEntry, METHOD_SESSION_BINDING_RESTORE_EVENT,
+        METHOD_SESSION_BINDING_RESTORE_LOOKUP, METHOD_SESSION_BINDING_RESTORE_RELEASE,
+    };
+    use crate::catalog::{HostCatalogSnapshot, ThinkingCatalog, rewrite_model_list_bytes_full};
+
+    // 1. Unknown/custom model with explicit upstream `thinking: true` must NOT be downgraded to false.
+    let empty_cat = ThinkingCatalog::from_json_slices(
+        br#"{"gemini":[{"id":"placeholder-only"}]}"#,
+        None,
+        "test".to_string(),
+    )
+    .expect("parse");
+    let host_cat = HostCatalogSnapshot::from_entries(&[
+        HostModelCatalogEntry {
+            id: "custom-thinker(none)".to_string(),
+            thinking: None,
+            providers: vec!["antigravity".to_string()],
+        },
+        HostModelCatalogEntry {
+            id: "custom-thinker".to_string(),
+            thinking: Some(crate::abi::HostModelCatalogThinking {
+                levels: vec!["low".to_string(), "high".to_string()],
+                ..Default::default()
+            }),
+            providers: vec!["antigravity".to_string()],
+        },
+    ]);
+    let list = json!({
+        "models": [
+            { "name": "models/custom-unknown-thinker", "thinking": true },
+            { "name": "models/custom-thinker", "thinking": false },
+            { "name": "models/custom-thinker(none)", "thinking": true },
+            { "name": "models/foo(8192)", "thinking": true },
+            { "name": "models/foo", "thinking": false }
+        ]
+    });
+    let resp = rewrite_model_list_bytes_full(
+        &serde_json::to_vec(&list).expect("encode"),
+        &PluginConfig::default(),
+        &empty_cat,
+        None,
+        Some(&host_cat),
+    )
+    .expect("rewrite");
+    let parsed: Value = serde_json::from_slice(resp.body.as_deref().expect("body")).expect("json");
+    let models = parsed["models"].as_array().expect("models");
+    assert_eq!(models[0]["thinking"], true);
+    // `custom-thinker(none)` must NOT collide with base `custom-thinker` in HostCatalogSnapshot!
+    assert_eq!(models[1]["thinking"], true);
+    assert_eq!(models[1]["supportedThinkingLevels"], json!(["low", "high"]));
+    assert_eq!(models[2]["thinking"], false);
+    // `models/foo(8192)` with `thinking: true` must NOT pollute `thinking_bases` for bare `models/foo`.
+    assert_eq!(models[4]["thinking"], false);
+
+    // 2. Restart resets loaded restore sequence to 0 so post-restart release(seq=1) deletes seq=500 entry.
+    let tmp_dir = std::env::temp_dir().join(format!("agy-restore-seq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let state_path = tmp_dir.join("restore.json");
+    let yaml = format!(
+        "sticky_session_scheduler: false\nsession_restore_state_path: \"{}\"\n",
+        state_path.to_string_lossy().replace('\\', "\\\\")
+    );
+    let rt1 = PluginRuntime::default();
+    let _ = dispatch_with_runtime(
+        &rt1,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(yaml.as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt1,
+        METHOD_SESSION_BINDING_RESTORE_EVENT,
+        &serde_json::to_vec(&json!({
+            "kind": "committed",
+            "binding_key": "bk-seq",
+            "session_key": "sk-seq",
+            "provider": "antigravity",
+            "auth_id": "ag-1",
+            "observed_at": "2026-12-22T10:00:00Z",
+            "expires_at": "2099-12-22T12:00:00Z",
+            "committed": true,
+            "sequence": 500
+        }))
+        .expect("encode"),
+    );
+
+    let rt2 = PluginRuntime::default();
+    let _ = dispatch_with_runtime(
+        &rt2,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(yaml.as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt2,
+        METHOD_SESSION_BINDING_RESTORE_RELEASE,
+        &serde_json::to_vec(&json!({
+            "session_keys": ["sk-seq"],
+            "sequence": 1
+        }))
+        .expect("encode"),
+    );
+    let lookup_after = decode_envelope(&dispatch_with_runtime(
+        &rt2,
+        METHOD_SESSION_BINDING_RESTORE_LOOKUP,
+        &serde_json::to_vec(&json!({
+            "binding_key": "bk-seq",
+            "session_key": "sk-seq",
+            "provider": "antigravity",
+            "candidates": [{ "ID": "ag-1", "Provider": "antigravity", "Priority": 0 }]
+        }))
+        .expect("encode"),
+    ));
+    assert!(lookup_after["result"].get("handled").is_none());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
