@@ -103,6 +103,7 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
         sticky_hits,
         sticky_failovers,
         sticky_failover_rejects,
+        quota_snapshot,
         stats_by_id,
     ) = rt.with_advisor(|advisor| {
         let profiles = fresh_profiles.unwrap_or_else(|| advisor.cached_isolation_profiles_cloned());
@@ -138,6 +139,7 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
             advisor.total_sticky_hits,
             advisor.total_sticky_failovers,
             advisor.total_sticky_failover_rejects,
+            advisor.quota_bucket_snapshot(now),
             stats_by_id,
         )
     });
@@ -276,6 +278,14 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "ttl_sec": cfg.sticky_session_ttl_sec,
                 "max_failover_hops": cfg.sticky_max_failover_hops,
                 "subagents_inherit_parent": cfg.sticky_session_subagents,
+            },
+            "quota_buckets": {
+                "enabled": cfg.share_quota_bucket_cooldown,
+                "active_exhausted_entries": quota_snapshot.active_exhausted_entries,
+                "active_exhausted_auths": quota_snapshot.active_exhausted_auths,
+                "recorded": quota_snapshot.recorded,
+                "avoided": quota_snapshot.avoided,
+                "cleared": quota_snapshot.cleared,
             },
             "summary": {
                 "total_credentials": profiles.len(),

@@ -15,6 +15,7 @@ Lean native **CLIProxyAPI (v8.1.29+, Plugin Schema v15)** dynamic-library plugin
 3. **Sticky Session Scheduler (`capabilities.scheduler`) & Multi-Auth Isolation Advisor**
    - **Unlimited-Failover Sticky Scheduler (`sticky_session_scheduler: true`, recommended for large fleets):** Takes full `capabilities.scheduler` control to pin sessions (`session_id -> auth_id` per provider family, sliding `sticky_session_ttl_sec`, optional `sticky_session_subagents`) while seamlessly failing over across **all** healthy accounts (`Acc #1 → #2 → #3 → ... → #N`, configurable via `sticky_max_failover_hops`, `0` = unlimited) instead of stopping at CPA's hardcoded 1-failover Antigravity cap. Pair with CPA `routing.session-affinity: false` and `routing.retry.max-retry-credentials: 0`.
    - **Native Advisor Mode (`sticky_session_scheduler: false`, default):** Warm session hits stay 100% native inside CPA (`session-affinity`) with zero RPC overhead via `SessionBindingAdvisor` + `SessionBindingOutcomeObserver`.
+   - **Passive Shared Quota-Bucket Failover (`share_quota_bucket_cooldown: true`, default):** Learns `QUOTA_EXHAUSTED` (and `RATE_LIMIT_EXCEEDED` with reset ≥ 5m) from `usage.handle` 429 payloads with **zero** extra probes to Google, immediately skipping exhausted credentials across shared quota buckets (`gemini-4-hydrogen*` ↔ `gemini-helium*`, plus effort/`-tiered` variants like `gemini-4-neon-*` and `claude-opus-5-5-*`). Pair with CPA `routing.cooldown.save-cooldown-status: true`.
    - Both modes strictly tier dedicated isolated proxies above shared/missing/invalid proxies, spread new sessions across credentials (`session_spread_window_sec`), respect soft concurrency (`max_in_flight_per_auth`), penalize recent `401`/`403`/`407`/`429`/`5xx` failures, normalize `X-Conversation-Id` → `X-Session-Id`, clear self-referential `X-Parent-Session-Id`, and strip `X-Agy-Bridge*` headers before credential selection.
 
 4. **Lightweight `/v1beta/models` Thinking & Effort Levels Parity (`response.intercept_after`)**
@@ -66,6 +67,7 @@ plugins:
       sticky_session_ttl_sec: 5400
       sticky_session_subagents: false
       sticky_max_failover_hops: 0
+      share_quota_bucket_cooldown: true
 ```
 
 ### 3. Audit Isolation Status

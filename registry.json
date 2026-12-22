@@ -4,9 +4,9 @@
     {
       "id": "agy-bridge-plugin",
       "name": "Agy Bridge Companion",
-      "description": "Lean native Antigravity outbound proxy guard, Gemini web_search normalizer, /v1beta/models thinking parity, multi-auth isolation advisor, and unlimited-failover sticky session scheduler for agy-bridge.",
+      "description": "Lean native Antigravity outbound proxy guard, Gemini web_search normalizer, /v1beta/models thinking parity, multi-auth isolation advisor, passive shared quota-bucket failover, and unlimited-failover sticky session scheduler for agy-bridge.",
       "author": "h2yq2a2g",
-      "version": "0.2.2",
+      "version": "0.3.0",
       "repository": "https://github.com/h2yq2a2g/agy-bridge-plugin",
       "homepage": "https://github.com/h2yq2a2g/agy-bridge-plugin",
       "license": "MIT",

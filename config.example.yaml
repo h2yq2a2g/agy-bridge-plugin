@@ -94,3 +94,7 @@ plugins:
 
       # Max cross-account failovers per sticky session before returning HTTP 429 (0 = unlimited).
       sticky_max_failover_hops: 0
+
+      # Passively share Antigravity 429 QUOTA_EXHAUSTED cooldowns (and >= 5m RATE_LIMIT_EXCEEDED resets)
+      # across model variants sharing the same quota bucket in RAM (zero extra probes to Google).
+      share_quota_bucket_cooldown: true

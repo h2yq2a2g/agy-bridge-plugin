@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod config;
 pub mod management;
 pub mod parity;
+pub mod quota;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
@@ -449,6 +450,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 "sticky_session_ttl_sec": parsed.sticky_session_ttl_sec,
                 "sticky_session_subagents": parsed.sticky_session_subagents,
                 "sticky_max_failover_hops": parsed.sticky_max_failover_hops,
+                "share_quota_bucket_cooldown": parsed.share_quota_bucket_cooldown,
             });
             let registration = build_registration(lifecycle.schema_version, &parsed);
 
@@ -458,6 +460,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             let active_cfg = rt.config_snapshot();
             rt.with_advisor(|advisor| {
                 advisor.sync_sticky_config(&active_cfg);
+                advisor.sync_quota_config(&active_cfg);
                 advisor.invalidate_isolation_cache();
             });
             {
@@ -637,7 +640,8 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(err) => return err,
             };
-            rt.with_advisor(|advisor| advisor.record_usage(&record));
+            let cfg = rt.config_snapshot();
+            rt.with_advisor(|advisor| advisor.record_usage(&record, &cfg));
             EMPTY_OK_ENVELOPE.to_vec()
         }
 

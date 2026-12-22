@@ -5,7 +5,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use url::Url;
@@ -17,6 +17,7 @@ use crate::abi::{
     SessionBindingOutcomeEvent, UsageRecord, header_first, host_call_json, host_log,
 };
 use crate::config::PluginConfig;
+use crate::quota::{antigravity_quota_bucket, parse_quota_exhaustion, parse_rfc3339_system_time};
 
 const ACTIVE_REQUEST_TTL: Duration = Duration::from_secs(30 * 60);
 const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -35,6 +36,7 @@ const MAX_SESSION_ID_BYTES: usize = 512;
 const MAX_RECENT_FAILURES: usize = 64;
 const MAX_AUTH_STATS: usize = 2_048;
 const AUTH_STATS_IDLE_TTL: Duration = Duration::from_secs(60 * 60);
+const MAX_QUOTA_COOLDOWN_BUCKETS_PER_AUTH: usize = 32;
 const MAX_SHARED_PROXY_PEERS_SHOWN: usize = 8;
 const WARN_RATE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -80,6 +82,22 @@ struct StickyProviderBinding {
 struct StickySessionEntry {
     bindings: Vec<StickyProviderBinding>,
     last_used_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct QuotaBucketEntry {
+    reset_at: Instant,
+    recorded_at: Instant,
+    recorded_wall: SystemTime,
+}
+
+#[derive(Debug)]
+pub struct QuotaBucketSnapshot {
+    pub active_exhausted_entries: usize,
+    pub active_exhausted_auths: usize,
+    pub recorded: u64,
+    pub avoided: u64,
+    pub cleared: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -218,6 +236,7 @@ pub struct AdvisorState {
     observe_binding_outcomes: bool,
     sticky_sessions: HashMap<String, StickySessionEntry>,
     sticky_ttl: Duration,
+    quota_cooldowns: HashMap<String, HashMap<String, QuotaBucketEntry>>,
     pub auth_stats: HashMap<String, AuthRuntimeStats>,
     isolation_cache: IsolationCache,
     last_pruned_at: Option<Instant>,
@@ -238,6 +257,9 @@ pub struct AdvisorState {
     pub total_sticky_hits: u64,
     pub total_sticky_failovers: u64,
     pub total_sticky_failover_rejects: u64,
+    pub total_quota_bucket_recorded: u64,
+    pub total_quota_bucket_avoided: u64,
+    pub total_quota_bucket_cleared: u64,
 }
 
 impl Default for AdvisorState {
@@ -249,6 +271,7 @@ impl Default for AdvisorState {
             observe_binding_outcomes: true,
             sticky_sessions: HashMap::new(),
             sticky_ttl: DEFAULT_STICKY_SESSION_TTL,
+            quota_cooldowns: HashMap::new(),
             auth_stats: HashMap::new(),
             isolation_cache: IsolationCache::default(),
             last_pruned_at: None,
@@ -269,6 +292,9 @@ impl Default for AdvisorState {
             total_sticky_hits: 0,
             total_sticky_failovers: 0,
             total_sticky_failover_rejects: 0,
+            total_quota_bucket_recorded: 0,
+            total_quota_bucket_avoided: 0,
+            total_quota_bucket_cleared: 0,
         }
     }
 }
@@ -289,6 +315,159 @@ impl AdvisorState {
         } else {
             self.sticky_sessions.clear();
         }
+    }
+
+    pub fn sync_quota_config(&mut self, cfg: &PluginConfig) {
+        if !cfg.share_quota_bucket_cooldown {
+            self.quota_cooldowns.clear();
+        }
+    }
+
+    pub fn quota_bucket_snapshot(&self, now: Instant) -> QuotaBucketSnapshot {
+        let mut active_entries = 0usize;
+        let mut active_auths = 0usize;
+        for buckets in self.quota_cooldowns.values() {
+            let live = buckets.values().filter(|e| e.reset_at > now).count();
+            if live > 0 {
+                active_auths += 1;
+                active_entries += live;
+            }
+        }
+        QuotaBucketSnapshot {
+            active_exhausted_entries: active_entries,
+            active_exhausted_auths: active_auths,
+            recorded: self.total_quota_bucket_recorded,
+            avoided: self.total_quota_bucket_avoided,
+            cleared: self.total_quota_bucket_cleared,
+        }
+    }
+
+    fn quota_reset_at_for_bucket(
+        &self,
+        auth_id: &str,
+        provider: &str,
+        bucket: Option<&str>,
+        now: Instant,
+    ) -> Option<Instant> {
+        let bucket_key = bucket?;
+        if !is_antigravity_provider(provider) {
+            return None;
+        }
+        let entry = self.quota_cooldowns.get(auth_id)?.get(bucket_key)?;
+        if entry.reset_at > now {
+            Some(entry.reset_at)
+        } else {
+            None
+        }
+    }
+
+    fn is_quota_exhausted_for_bucket(
+        &self,
+        auth_id: &str,
+        provider: &str,
+        bucket: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        self.quota_reset_at_for_bucket(auth_id, provider, bucket, now)
+            .is_some()
+    }
+
+    fn record_quota_bucket_cooldown(
+        &mut self,
+        auth_id: &str,
+        bucket: String,
+        reset_at: Instant,
+        now: Instant,
+        now_wall: SystemTime,
+    ) {
+        let cap = self.auth_stats_cap();
+        if !self.quota_cooldowns.contains_key(auth_id) && self.quota_cooldowns.len() >= cap {
+            self.quota_cooldowns.retain(|_, buckets| {
+                buckets.retain(|_, entry| entry.reset_at > now);
+                !buckets.is_empty()
+            });
+            if self.quota_cooldowns.len() >= cap {
+                evict_oldest_entries(
+                    &mut self.quota_cooldowns,
+                    cap,
+                    |buckets| buckets.values().map(|e| e.recorded_at).max(),
+                    |_| {},
+                );
+            }
+        }
+        let buckets = self
+            .quota_cooldowns
+            .entry(auth_id.to_string())
+            .or_default();
+        buckets.retain(|_, e| e.reset_at > now);
+        if !buckets.contains_key(&bucket) && buckets.len() >= MAX_QUOTA_COOLDOWN_BUCKETS_PER_AUTH
+            && let Some(oldest_key) = buckets
+                .iter()
+                .min_by_key(|(_, e)| e.recorded_at)
+                .map(|(k, _)| k.clone())
+        {
+            buckets.remove(&oldest_key);
+        }
+        let is_new_or_extended = buckets
+            .get(&bucket)
+            .is_none_or(|prev| reset_at > prev.reset_at);
+        if is_new_or_extended {
+            buckets.insert(
+                bucket,
+                QuotaBucketEntry {
+                    reset_at,
+                    recorded_at: now,
+                    recorded_wall: now_wall,
+                },
+            );
+            self.total_quota_bucket_recorded = self.total_quota_bucket_recorded.saturating_add(1);
+        }
+    }
+
+    fn clear_quota_bucket_cooldown_if_fresh(
+        &mut self,
+        auth_id: &str,
+        bucket: &str,
+        req_started_wall: Option<SystemTime>,
+        req_started_mono: Option<Instant>,
+    ) {
+        let mut remove_auth = false;
+        if let Some(buckets) = self.quota_cooldowns.get_mut(auth_id) {
+            if let Some(entry) = buckets.get(bucket) {
+                let fresh_by_wall = req_started_wall.map(|ts| ts >= entry.recorded_wall);
+                let fresh_by_mono = req_started_mono.map(|ts| ts >= entry.recorded_at);
+                // Only clear if the succeeding request actually started after this 429 was
+                // recorded (preventing an already in-flight request from wiping a fresh 429).
+                let should_clear = match (fresh_by_wall, fresh_by_mono) {
+                    (Some(ok), _) => ok,
+                    (None, Some(ok)) => ok,
+                    (None, None) => true,
+                };
+                if should_clear {
+                    buckets.remove(bucket);
+                    self.total_quota_bucket_cleared =
+                        self.total_quota_bucket_cleared.saturating_add(1);
+                }
+            }
+            remove_auth = buckets.is_empty();
+        }
+        if remove_auth {
+            self.quota_cooldowns.remove(auth_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn expire_quota_cooldown_for_test(&mut self, auth_id: &str, model: &str) {
+        if let Some(bucket) = antigravity_quota_bucket(model)
+            && let Some(buckets) = self.quota_cooldowns.get_mut(auth_id)
+            && let Some(entry) = buckets.get_mut(&bucket)
+        {
+            entry.reset_at = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+        self.last_pruned_at = None;
+        self.prune_stale(Instant::now());
     }
 
     #[cfg(test)]
@@ -450,7 +629,7 @@ impl AdvisorState {
         }
     }
 
-    pub fn record_usage(&mut self, record: &UsageRecord) {
+    pub fn record_usage(&mut self, record: &UsageRecord, cfg: &PluginConfig) {
         let auth_id = record.auth_id.trim();
         if auth_id.is_empty() {
             return;
@@ -463,11 +642,22 @@ impl AdvisorState {
             self.record_selection_auth(sel_id, auth_id, now);
         }
 
+        let is_ag_provider = is_antigravity_provider(&record.provider)
+            || (record.provider.trim().is_empty()
+                && self
+                    .isolation_cache
+                    .profiles_by_id
+                    .get(auth_id)
+                    .is_some_and(|p| is_antigravity_provider(&p.provider)));
+
         let stats = self.auth_stats.entry(auth_id.to_string()).or_default();
         stats.total_requests = stats.total_requests.saturating_add(1);
         stats.touch(now);
         if record.failed {
-            let status = record.failure.as_ref().map(|f| f.status_code).unwrap_or(0);
+            let (status, body) = match record.failure.as_ref() {
+                Some(f) => (f.status_code, f.body.as_str()),
+                None => (0, ""),
+            };
             // Penalize network errors (0), revoked auth (401), forbidden/ToS (403),
             // broken proxy auth (407), rate-limit/quota (429), and upstream 5xx.
             if status == 0 || matches!(status, 401 | 403 | 407 | 429 | 500..=599) {
@@ -476,6 +666,53 @@ impl AdvisorState {
             if status > 0 {
                 stats.last_failure_status = Some(status);
             }
+            if cfg.share_quota_bucket_cooldown
+                && is_ag_provider
+                && status == 429
+            {
+                let now_wall = SystemTime::now();
+                if let Some(exhaustion) = parse_quota_exhaustion(status, body, now_wall)
+                    && let Some(reset_at) = now.checked_add(exhaustion.duration)
+                {
+                    let record_model = if !record.model.trim().is_empty() {
+                        record.model.as_str()
+                    } else {
+                        exhaustion.metadata_model.as_deref().unwrap_or("")
+                    };
+                    if let Some(bucket) = antigravity_quota_bucket(record_model) {
+                        self.record_quota_bucket_cooldown(auth_id, bucket, reset_at, now, now_wall);
+                    }
+                    if let Some(meta_model) = exhaustion.metadata_model.as_deref()
+                        && let Some(meta_bucket) = antigravity_quota_bucket(meta_model)
+                    {
+                        self.record_quota_bucket_cooldown(
+                            auth_id,
+                            meta_bucket,
+                            reset_at,
+                            now,
+                            now_wall,
+                        );
+                    }
+                }
+            }
+        } else if cfg.share_quota_bucket_cooldown
+            && is_ag_provider
+            && let Some(bucket) = antigravity_quota_bucket(&record.model)
+        {
+            let req_started_wall = parse_rfc3339_system_time(&record.requested_at);
+            let req_started_mono = if !record.request_id.is_empty() {
+                self.active_requests
+                    .get(&record.request_id)
+                    .map(|r| r.started_at)
+            } else {
+                None
+            };
+            self.clear_quota_bucket_cooldown_if_fresh(
+                auth_id,
+                &bucket,
+                req_started_wall,
+                req_started_mono,
+            );
         }
     }
 
@@ -855,53 +1092,50 @@ impl AdvisorState {
             return (SchedulerPickResponse::default(), None);
         }
 
+        // Never steer non-sticky advisor picks onto credentials positively blocked by the
+        // outbound proxy guard (otherwise quota_ok outranking tier 0 triggers an avoidable 503).
+        let mut eligible: Vec<&SchedulerAuthCandidate> = Vec::with_capacity(top_candidates.len());
+        let mut blocked_ids: Vec<String> = Vec::new();
+        for cand in &top_candidates {
+            if self.is_positively_proxy_blocked(cand, cfg) {
+                blocked_ids.push(cand.id.clone());
+            } else {
+                eligible.push(*cand);
+            }
+        }
+        if eligible.is_empty() {
+            return (decline_with_exclusions(blocked_ids), None);
+        }
+
         let now = Instant::now();
         self.prune_stale(now);
 
-        let seed = self.tie_break_seed;
-        let top_count = top_candidates.len();
-        let best = top_candidates
-            .into_iter()
-            .map(|c| (self.score_candidate(c.id.as_str(), c.provider.as_str(), cfg, now), c))
-            .max_by(|(score_a, a), (score_b, b)| {
-                score_a
-                    .cmp(score_b)
-                    .then_with(|| tie_break_hash(seed, &a.id).cmp(&tie_break_hash(seed, &b.id)))
-                    .then_with(|| b.id.cmp(&a.id))
-            });
-
-        let Some(((chosen_tier, _), chosen)) = best else {
-            return (SchedulerPickResponse::default(), None);
+        let req_bucket = if cfg.share_quota_bucket_cooldown {
+            antigravity_quota_bucket(&req.model)
+        } else {
+            None
+        };
+        let (chosen, _, warning) =
+            self.select_best_scored(&eligible, req_bucket.as_deref(), cfg, now, false);
+        let Some(chosen) = chosen else {
+            return (decline_with_exclusions(blocked_ids), None);
         };
 
-        let mut warning = None;
-        if cfg.prefer_isolated_proxy_auths
-            && is_antigravity_provider(&chosen.provider)
-            && chosen_tier < TIER_UNKNOWN_UNCACHED
-            && self
-                .last_no_isolated_warn
-                .is_none_or(|ts| now.saturating_duration_since(ts) >= WARN_RATE_LIMIT)
-        {
-            self.last_no_isolated_warn = Some(now);
-            warning = Some(format!(
-                "agy-bridge-plugin: 0/{top_count} top-priority antigravity candidates have a dedicated isolated proxy_url; selected {} (tier={chosen_tier})",
-                chosen.id
-            ));
-        }
-
         self.total_advice_handled = self.total_advice_handled.saturating_add(1);
-        let stats = self.auth_stats.entry(chosen.id.clone()).or_default();
+        let chosen_id = chosen.id.clone();
+        let stats = self.auth_stats.entry(chosen_id.clone()).or_default();
         stats.last_bound_at = Some(now);
         stats.touch(now);
 
         if let Some(selection_id) = extract_selection_id(req) {
-            self.record_selection_auth(&selection_id, &chosen.id, now);
+            self.record_selection_auth(&selection_id, &chosen_id, now);
         }
 
         (
             SchedulerPickResponse {
-                auth_id: chosen.id.clone(),
+                auth_id: chosen_id,
                 handled: true,
+                exclude_candidates: blocked_ids,
                 ..SchedulerPickResponse::default()
             },
             warning,
@@ -1011,28 +1245,77 @@ impl AdvisorState {
             .iter()
             .map(|c| canonical_provider(&c.provider))
             .collect();
+        let has_ag_candidate = eligible.iter().any(|c| is_antigravity_provider(&c.provider));
+        let req_bucket = if cfg.share_quota_bucket_cooldown && has_ag_candidate {
+            antigravity_quota_bucket(&req.model)
+        } else {
+            None
+        };
         let is_count_tokens = is_count_tokens_operation(metadata);
         let (primary_sid, parent_sid) = extract_sticky_session_ids(req);
 
-        // Read-only path for countTokens: honor an existing healthy sticky binding if present,
-        // otherwise pick the best scored candidate without creating or mutating any binding.
+        // Read-only path for countTokens: honor an existing healthy sticky binding if present
+        // (unless exhausted for this model while a healthy candidate exists), otherwise pick
+        // the best scored candidate without creating or mutating any binding.
         if is_count_tokens {
+            let mut count_pool_override: Option<Vec<&SchedulerAuthCandidate>> = None;
             if let Some(ref sid) = primary_sid
-                && let Some(bound_id) =
-                    self.peek_healthy_sticky_auth(sid, &eligible_providers, &eligible, now, ttl)
+                && let Some((bound_id, bound_provider)) =
+                    self.peek_healthy_sticky_binding(sid, &eligible_providers, &eligible, now, ttl)
             {
-                self.total_advice_handled = self.total_advice_handled.saturating_add(1);
-                return (
-                    SchedulerPickResponse {
-                        auth_id: bound_id,
-                        handled: true,
-                        ..SchedulerPickResponse::default()
-                    },
-                    None,
+                let bound_exhausted = self.is_quota_exhausted_for_bucket(
+                    &bound_id,
+                    &bound_provider,
+                    req_bucket.as_deref(),
+                    now,
                 );
+                let has_healthy_alt = bound_exhausted
+                    && eligible.iter().any(|c| {
+                        c.id != bound_id
+                            && !self.is_quota_exhausted_for_bucket(
+                                &c.id,
+                                &c.provider,
+                                req_bucket.as_deref(),
+                                now,
+                            )
+                    });
+                if !has_healthy_alt {
+                    self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+                    return (
+                        SchedulerPickResponse {
+                            auth_id: bound_id,
+                            handled: true,
+                            ..SchedulerPickResponse::default()
+                        },
+                        None,
+                    );
+                }
+                let same_provider: Vec<&SchedulerAuthCandidate> = eligible
+                    .iter()
+                    .copied()
+                    .filter(|c| canonical_provider(&c.provider) == bound_provider)
+                    .collect();
+                if same_provider.iter().any(|c| {
+                    !self.is_quota_exhausted_for_bucket(
+                        &c.id,
+                        &c.provider,
+                        req_bucket.as_deref(),
+                        now,
+                    )
+                }) {
+                    count_pool_override = Some(same_provider);
+                }
             }
-            if eligible.iter().any(|c| is_antigravity_provider(&c.provider)) {
-                let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
+            if has_ag_candidate {
+                let pool: &[&SchedulerAuthCandidate] =
+                    count_pool_override.as_deref().unwrap_or(&eligible);
+                let (chosen, _, warning) = self.select_best_scored(
+                    pool,
+                    req_bucket.as_deref(),
+                    cfg,
+                    now,
+                    count_pool_override.is_some(),
+                );
                 if let Some(chosen) = chosen {
                     self.total_advice_handled = self.total_advice_handled.saturating_add(1);
                     return (
@@ -1057,13 +1340,14 @@ impl AdvisorState {
         };
 
         let Some(sid) = effective_sid else {
-            // Stateless request without a session ID: still apply isolation/load scoring for
+            // Stateless request without a session ID: still apply isolation/load/quota scoring for
             // Antigravity pools, otherwise delegate to CPA's native routing.strategy.
             let has_ag = eligible.iter().any(|c| is_antigravity_provider(&c.provider));
             if !has_ag || (eligible.len() < 2 && blocked_ids.is_empty()) {
                 return (decline_with_exclusions(blocked_ids), None);
             }
-            let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
+            let (chosen, _, warning) =
+                self.select_best_scored(&eligible, req_bucket.as_deref(), cfg, now, false);
             let Some(chosen) = chosen else {
                 return (decline_with_exclusions(blocked_ids), None);
             };
@@ -1085,24 +1369,53 @@ impl AdvisorState {
         // 1. Check existing non-expired binding for this session within the eligible providers.
         let existing_match = self.lookup_live_binding_state(&sid, &eligible_providers, now, ttl);
         if let Some((bound_auth_id, bound_provider, failover_hops)) = existing_match {
+            let mut bound_quota_bypassed = false;
             if let Some(hit) = eligible.iter().copied().find(|c| c.id == bound_auth_id) {
-                self.touch_sticky_binding(&sid, &hit.id, &canonical_provider(&hit.provider), now);
-                self.total_sticky_hits = self.total_sticky_hits.saturating_add(1);
-                self.total_advice_handled = self.total_advice_handled.saturating_add(1);
-                if let Some(stats) = self.auth_stats.get_mut(&hit.id) {
-                    stats.touch(now);
-                }
-                return (
-                    SchedulerPickResponse {
-                        auth_id: hit.id.clone(),
-                        handled: true,
-                        ..SchedulerPickResponse::default()
-                    },
-                    None,
+                let bound_exhausted = self.is_quota_exhausted_for_bucket(
+                    &hit.id,
+                    &hit.provider,
+                    req_bucket.as_deref(),
+                    now,
                 );
+                let has_healthy_same_or_any = bound_exhausted
+                    && eligible.iter().any(|c| {
+                        c.id != hit.id
+                            && !self.is_quota_exhausted_for_bucket(
+                                &c.id,
+                                &c.provider,
+                                req_bucket.as_deref(),
+                                now,
+                            )
+                    });
+                if !has_healthy_same_or_any {
+                    self.touch_sticky_binding(
+                        &sid,
+                        &hit.id,
+                        &canonical_provider(&hit.provider),
+                        now,
+                    );
+                    self.total_sticky_hits = self.total_sticky_hits.saturating_add(1);
+                    self.total_advice_handled = self.total_advice_handled.saturating_add(1);
+                    if let Some(stats) = self.auth_stats.get_mut(&hit.id) {
+                        stats.touch(now);
+                    }
+                    return (
+                        SchedulerPickResponse {
+                            auth_id: hit.id.clone(),
+                            handled: true,
+                            ..SchedulerPickResponse::default()
+                        },
+                        None,
+                    );
+                }
+                // Passive shared quota-bucket hit: bypass the exhausted bound credential
+                // immediately so this request hits a healthy account on the very first attempt.
+                // `select_best_scored` increments `total_quota_bucket_avoided` once when selecting.
+                bound_quota_bypassed = true;
             }
 
-            // Bound account is unavailable (failed / cooldown / already tried / proxy-blocked).
+            // Bound account is unavailable (failed / cooldown / already tried / proxy-blocked /
+            // quota-bucket exhausted with a healthy alternative available).
             if cfg.sticky_max_failover_hops > 0 && failover_hops >= cfg.sticky_max_failover_hops {
                 self.total_sticky_failover_rejects =
                     self.total_sticky_failover_rejects.saturating_add(1);
@@ -1126,19 +1439,46 @@ impl AdvisorState {
             // Prefer same-provider candidates first on mixed routes so Antigravity requests
             // carrying thought signatures stay within Antigravity (avoiding CPA's cross-provider
             // replay rejection) whenever another healthy same-provider credential exists.
+            // If every remaining same-provider candidate is quota-exhausted (whether the
+            // originally bound auth is still in `eligible` or already dropped by CPA) while
+            // another provider in `eligible` is healthy, fall through to `&eligible`.
             let same_provider: Vec<&SchedulerAuthCandidate> = eligible
                 .iter()
                 .copied()
                 .filter(|c| canonical_provider(&c.provider) == bound_provider)
                 .collect();
-            let failover_pool: &[&SchedulerAuthCandidate] = if same_provider.is_empty() {
-                &eligible
-            } else {
-                &same_provider
-            };
+            let same_provider_has_healthy = same_provider.iter().any(|c| {
+                !self.is_quota_exhausted_for_bucket(
+                    &c.id,
+                    &c.provider,
+                    req_bucket.as_deref(),
+                    now,
+                )
+            });
+            let eligible_has_healthy = eligible.iter().any(|c| {
+                !self.is_quota_exhausted_for_bucket(
+                    &c.id,
+                    &c.provider,
+                    req_bucket.as_deref(),
+                    now,
+                )
+            });
+            let failover_pool: &[&SchedulerAuthCandidate] =
+                if same_provider.is_empty() || (!same_provider_has_healthy && eligible_has_healthy)
+                {
+                    &eligible
+                } else {
+                    &same_provider
+                };
 
             // Rebind seamlessly to the next best healthy candidate (Acc #1 -> #2 -> #3 -> ... -> #N).
-            let (chosen, _, warning) = self.select_best_scored(failover_pool, cfg, now);
+            let (chosen, _, warning) = self.select_best_scored(
+                failover_pool,
+                req_bucket.as_deref(),
+                cfg,
+                now,
+                bound_quota_bypassed,
+            );
             let Some(chosen) = chosen else {
                 return (decline_with_exclusions(blocked_ids), None);
             };
@@ -1176,6 +1516,12 @@ impl AdvisorState {
             && psid != &sid
             && let Some((parent_auth_id, parent_provider)) =
                 self.peek_healthy_sticky_binding(psid, &eligible_providers, &eligible, now, ttl)
+            && !self.is_quota_exhausted_for_bucket(
+                &parent_auth_id,
+                &parent_provider,
+                req_bucket.as_deref(),
+                now,
+            )
         {
             self.touch_sticky_binding(psid, &parent_auth_id, &parent_provider, now);
             self.upsert_sticky_binding(
@@ -1203,7 +1549,8 @@ impl AdvisorState {
         }
 
         // 3. Brand-new session: score candidates and pin to the best healthy credential.
-        let (chosen, _, warning) = self.select_best_scored(&eligible, cfg, now);
+        let (chosen, _, warning) =
+            self.select_best_scored(&eligible, req_bucket.as_deref(), cfg, now, false);
         let Some(chosen) = chosen else {
             return (decline_with_exclusions(blocked_ids), None);
         };
@@ -1237,19 +1584,33 @@ impl AdvisorState {
     fn select_best_scored<'a>(
         &mut self,
         candidates: &[&'a SchedulerAuthCandidate],
+        req_bucket: Option<&str>,
         cfg: &PluginConfig,
         now: Instant,
+        force_quota_avoided: bool,
     ) -> (Option<&'a SchedulerAuthCandidate>, u8, Option<String>) {
         let seed = self.tie_break_seed;
         let cand_count = candidates.len();
+        let mut best_exhausted_raw: Option<(u8, i64, u64)> = None;
+        let mut has_isolated_or_uncached = false;
         let best = candidates
             .iter()
             .copied()
             .map(|c| {
-                (
-                    self.score_candidate(c.id.as_str(), c.provider.as_str(), cfg, now),
-                    c,
-                )
+                let scored =
+                    self.score_candidate(c.id.as_str(), c.provider.as_str(), req_bucket, cfg, now);
+                if scored.1 >= TIER_UNKNOWN_UNCACHED {
+                    has_isolated_or_uncached = true;
+                }
+                if !scored.0 {
+                    // Compare against the exhausted candidate's underlying (tier, normal_score)
+                    // only to detect whether quota avoidance actually changed the winner.
+                    let raw = (scored.1, self.intra_tier_load_score(c.id.as_str(), cfg, now), tie_break_hash(seed, &c.id));
+                    if best_exhausted_raw.is_none_or(|prev| raw > prev) {
+                        best_exhausted_raw = Some(raw);
+                    }
+                }
+                (scored, c)
             })
             .max_by(|(score_a, a), (score_b, b)| {
                 score_a
@@ -1258,13 +1619,21 @@ impl AdvisorState {
                     .then_with(|| b.id.cmp(&a.id))
             });
 
-        let Some(((chosen_tier, _), chosen)) = best else {
+        let Some(((chosen_quota_ok, chosen_tier, chosen_score), chosen)) = best else {
             return (None, 0, None);
         };
+        if chosen_quota_ok {
+            let chosen_raw = (chosen_tier, chosen_score, tie_break_hash(seed, &chosen.id));
+            let changed_winner = best_exhausted_raw.is_some_and(|exh| exh > chosen_raw);
+            if force_quota_avoided || changed_winner {
+                self.total_quota_bucket_avoided = self.total_quota_bucket_avoided.saturating_add(1);
+            }
+        }
 
         let mut warning = None;
         if cfg.prefer_isolated_proxy_auths
             && is_antigravity_provider(&chosen.provider)
+            && !has_isolated_or_uncached
             && chosen_tier < TIER_UNKNOWN_UNCACHED
             && self
                 .last_no_isolated_warn
@@ -1327,18 +1696,6 @@ impl AdvisorState {
             .filter(|b| eligible_providers.contains(&b.provider))
             .max_by_key(|b| b.last_used_at)
             .map(|b| (b.auth_id.clone(), b.provider.clone(), b.failover_hops))
-    }
-
-    fn peek_healthy_sticky_auth(
-        &self,
-        sid: &str,
-        eligible_providers: &HashSet<String>,
-        eligible: &[&SchedulerAuthCandidate],
-        now: Instant,
-        ttl: Duration,
-    ) -> Option<String> {
-        self.peek_healthy_sticky_binding(sid, eligible_providers, eligible, now, ttl)
-            .map(|(auth_id, _)| auth_id)
     }
 
     fn peek_healthy_sticky_binding(
@@ -1430,17 +1787,45 @@ impl AdvisorState {
         self.prune_stale(Instant::now());
     }
 
-    /// Scores a candidate using strict lexical `(isolation_tier, intra_tier_score)`.
+    /// Scores a candidate using strict lexical `(quota_ok, isolation_tier, intra_tier_score)`.
+    /// Under `share_quota_bucket_cooldown`, any Antigravity credential whose shared quota bucket
+    /// is actively exhausted (`quota_ok = false`) strictly loses to healthy credentials; when ALL
+    /// candidates are exhausted, proxy isolation `tier` is still preserved first and the credential
+    /// with the earliest `reset_at` wins within that tier (higher negative seconds-until-reset).
     /// Under `prefer_isolated_proxy_auths`, a dedicated isolated proxy Antigravity credential
     /// (tier 3) NEVER loses to a shared-proxy (tier 1) or missing/invalid-proxy (tier 0) credential.
-    /// Non-Antigravity credentials stay neutral (tier 3) so mixed routes are never distorted.
+    /// Non-Antigravity credentials stay neutral (quota_ok=true, tier 3) so mixed routes are never distorted.
     fn score_candidate(
         &self,
         auth_id: &str,
         provider: &str,
+        req_bucket: Option<&str>,
         cfg: &PluginConfig,
         now: Instant,
-    ) -> (u8, i64) {
+    ) -> (bool, u8, i64) {
+        if let Some(reset_at) = self.quota_reset_at_for_bucket(auth_id, provider, req_bucket, now) {
+            let remaining_secs = reset_at.saturating_duration_since(now).as_secs() as i64;
+            let tier = if cfg.prefer_isolated_proxy_auths {
+                self.isolation_tier_for(auth_id, provider)
+            } else {
+                0
+            };
+            return (false, tier, -remaining_secs);
+        }
+
+        let score = self.intra_tier_load_score(auth_id, cfg, now);
+
+        // 4. Lexical isolation tier (applied to Antigravity credentials; non-Antigravity stays neutral).
+        let tier = if cfg.prefer_isolated_proxy_auths {
+            self.isolation_tier_for(auth_id, provider)
+        } else {
+            0
+        };
+
+        (true, tier, score)
+    }
+
+    fn intra_tier_load_score(&self, auth_id: &str, cfg: &PluginConfig, now: Instant) -> i64 {
         let mut score: i64 = 0;
 
         let (in_flight, recent_failures, secs_since_bind) =
@@ -1480,34 +1865,30 @@ impl AdvisorState {
             score = score.saturating_add(1_500);
         }
 
-        // 4. Lexical isolation tier (applied to Antigravity credentials; non-Antigravity stays neutral).
-        let tier = if cfg.prefer_isolated_proxy_auths {
-            if !is_antigravity_provider(provider) {
-                TIER_ISOLATED_PROXY
-            } else {
-                match self.isolation_cache.profiles_by_id.get(auth_id) {
-                    Some(profile) => {
-                        if matches!(
-                            profile.isolation_status.as_str(),
-                            "read_error" | "uninspected"
-                        ) {
-                            TIER_UNKNOWN_UNCACHED
-                        } else if profile.has_proxy && profile.proxy_shared_count == 0 {
-                            TIER_ISOLATED_PROXY
-                        } else if profile.has_proxy {
-                            TIER_SHARED_PROXY
-                        } else {
-                            TIER_MISSING_OR_INVALID_PROXY
-                        }
-                    }
-                    None => TIER_UNKNOWN_UNCACHED,
+        score
+    }
+
+    fn isolation_tier_for(&self, auth_id: &str, provider: &str) -> u8 {
+        if !is_antigravity_provider(provider) {
+            return TIER_ISOLATED_PROXY;
+        }
+        match self.isolation_cache.profiles_by_id.get(auth_id) {
+            Some(profile) => {
+                if matches!(
+                    profile.isolation_status.as_str(),
+                    "read_error" | "uninspected"
+                ) {
+                    TIER_UNKNOWN_UNCACHED
+                } else if profile.has_proxy && profile.proxy_shared_count == 0 {
+                    TIER_ISOLATED_PROXY
+                } else if profile.has_proxy {
+                    TIER_SHARED_PROXY
+                } else {
+                    TIER_MISSING_OR_INVALID_PROXY
                 }
             }
-        } else {
-            0
-        };
-
-        (tier, score)
+            None => TIER_UNKNOWN_UNCACHED,
+        }
     }
 
     fn auth_stats_cap(&self) -> usize {
@@ -1616,6 +1997,19 @@ impl AdvisorState {
             .is_some_and(|ts| now.saturating_duration_since(ts) >= UNKNOWN_AUTH_NEGATIVE_TTL)
         {
             self.isolation_cache.unknown_auth_overflow_at = None;
+        }
+
+        self.quota_cooldowns.retain(|_, buckets| {
+            buckets.retain(|_, entry| entry.reset_at > now);
+            !buckets.is_empty()
+        });
+        if self.quota_cooldowns.len() > stats_cap {
+            evict_oldest_entries(
+                &mut self.quota_cooldowns,
+                stats_cap,
+                |buckets| buckets.values().map(|e| e.recorded_at).max(),
+                |_| {},
+            );
         }
 
         if self.auth_stats.len() > stats_cap {

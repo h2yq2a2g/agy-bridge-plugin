@@ -66,6 +66,11 @@ pub struct PluginConfig {
     /// Maximum cross-account failover hops allowed per sticky session before returning HTTP 429.
     /// `0` (default) means unlimited failover across all healthy accounts.
     pub sticky_max_failover_hops: usize,
+
+    /// Passively share Antigravity HTTP 429 `QUOTA_EXHAUSTED` cooldowns (and long >= 5m
+    /// `RATE_LIMIT_EXCEEDED` resets) across model variants that share the same quota bucket
+    /// in RAM, avoiding repeated 429 probes with zero extra outbound RPCs.
+    pub share_quota_bucket_cooldown: bool,
 }
 
 impl Default for PluginConfig {
@@ -84,6 +89,7 @@ impl Default for PluginConfig {
             sticky_session_ttl_sec: 5_400,
             sticky_session_subagents: false,
             sticky_max_failover_hops: 0,
+            share_quota_bucket_cooldown: true,
         }
     }
 }
@@ -232,6 +238,13 @@ pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRe
                     default: Some(json!(0)),
                     enum_values: Vec::new(),
                     description: "Max cross-account failovers per sticky session before returning HTTP 429 (0 = unlimited, keep failing over through all healthy accounts).".to_string(),
+                },
+                ConfigField {
+                    name: "share_quota_bucket_cooldown".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(true)),
+                    enum_values: Vec::new(),
+                    description: "Passively share Antigravity 429 QUOTA_EXHAUSTED cooldowns across model variants in the same quota bucket (e.g. gemini-4-hydrogen & gemini-helium, effort suffixes) in RAM with zero extra Google probes.".to_string(),
                 },
             ],
         },

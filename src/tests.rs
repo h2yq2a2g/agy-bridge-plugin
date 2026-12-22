@@ -2291,3 +2291,832 @@ fn refresh_coordinator_enforces_2s_gap_for_unknown_auth_and_waits_when_in_flight
         !rt.with_advisor(|a| a.has_unknown_auth_negative_entry_for_test("ag-fail-probe"))
     );
 }
+
+#[test]
+fn quota_bucket_classifier_and_429_parser_handle_real_google_payloads() {
+    use crate::quota::{
+        DEFAULT_HARD_QUOTA_COOLDOWN, antigravity_quota_bucket, parse_quota_exhaustion,
+    };
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    // 1. Proven shared hydrogen/helium bucket vs isolated neon/carbon/claude buckets.
+    assert_eq!(
+        antigravity_quota_bucket("gemini-4-hydrogen-medium").as_deref(),
+        Some("ag-gemini-hydrogen-helium")
+    );
+    assert_eq!(
+        antigravity_quota_bucket("models/gemini-helium-xhigh").as_deref(),
+        Some("ag-gemini-hydrogen-helium")
+    );
+    assert_eq!(
+        antigravity_quota_bucket("gemini-helium-high").as_deref(),
+        Some("ag-gemini-hydrogen-helium")
+    );
+    assert_eq!(
+        antigravity_quota_bucket("gemini-4-hydrogen-tiered-xhigh").as_deref(),
+        Some("ag-gemini-hydrogen-helium")
+    );
+    assert_eq!(
+        antigravity_quota_bucket("gemini-4-neon-xhigh").as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(
+        antigravity_quota_bucket("gemini-4-neon-low").as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(
+        antigravity_quota_bucket("claude-opus-5-5-high").as_deref(),
+        Some("claude-opus-5-5")
+    );
+    assert_eq!(
+        antigravity_quota_bucket("claude-opus-5-5(max)").as_deref(),
+        Some("claude-opus-5-5")
+    );
+    assert_eq!(
+        antigravity_quota_bucket("custom-model(thinking)"),
+        antigravity_quota_bucket("custom-model-thinking")
+    );
+    assert_ne!(
+        antigravity_quota_bucket("claude-opus-5-5-high"),
+        antigravity_quota_bucket("gemini-4-hydrogen-medium")
+    );
+    assert_ne!(
+        antigravity_quota_bucket("gemini-4-neon-xhigh"),
+        antigravity_quota_bucket("gemini-helium-xhigh")
+    );
+    assert_eq!(antigravity_quota_bucket(""), None);
+
+    // 2. Real Google cloudcode-pa.googleapis.com 429 QUOTA_EXHAUSTED payload with RFC3339 timestamp.
+    // Fixed reference wall clock: 2026-12-22T16:49:18Z (epoch 1797958158).
+    let now_wall = UNIX_EPOCH + Duration::from_secs(1_797_958_158);
+    let real_body = json!({
+        "error": {
+            "code": 429,
+            "message": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 158h48m39s.",
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "QUOTA_EXHAUSTED",
+                    "domain": "cloudcode-pa.googleapis.com",
+                    "metadata": {
+                        "uiMessage": "true",
+                        "model": "gemini-4-hydrogen-medium",
+                        "quotaResetDelay": "158h48m39.257542369s",
+                        "quotaResetTimeStamp": "2026-12-29T04:37:57Z"
+                    }
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "571719.257542369s"
+                }
+            ]
+        }
+    })
+    .to_string();
+    let parsed = parse_quota_exhaustion(429, &real_body, now_wall).expect("must parse real 429");
+    assert_eq!(parsed.reason, "QUOTA_EXHAUSTED");
+    assert_eq!(
+        parsed.metadata_model.as_deref(),
+        Some("gemini-4-hydrogen-medium")
+    );
+    // 2026-12-29T04:37:57Z - 2026-12-22T16:49:18Z = 560,919s.
+    assert_eq!(parsed.duration, Duration::from_secs(560_919));
+
+    // 3. Past quotaResetTimeStamp is ignored cleanly.
+    let past_body = json!({
+        "error": {
+            "code": 429,
+            "details": [{
+                "reason": "QUOTA_EXHAUSTED",
+                "metadata": { "quotaResetTimeStamp": "2020-01-01T00:00:00Z" }
+            }]
+        }
+    })
+    .to_string();
+    assert!(parse_quota_exhaustion(429, &past_body, now_wall).is_none());
+
+    // 4. Priority fallback: quotaResetDelay, retryDelay, "Resets in ...", and 15m default.
+    let q_delay = json!({
+        "error": {
+            "details": [{
+                "reason": "QUOTA_ENDPOINT_EXHAUSTED",
+                "metadata": { "quotaResetDelay": "2h30m" }
+            }]
+        }
+    })
+    .to_string();
+    assert_eq!(
+        parse_quota_exhaustion(429, &q_delay, now_wall)
+            .expect("quotaResetDelay")
+            .duration,
+        Duration::from_secs(9_000)
+    );
+
+    let r_delay = json!({
+        "error": {
+            "details": [
+                { "reason": "QUOTA_PRODUCT_EXHAUSTED" },
+                { "retryDelay": "601.2s" }
+            ]
+        }
+    })
+    .to_string();
+    assert_eq!(
+        parse_quota_exhaustion(429, &r_delay, now_wall)
+            .expect("retryDelay")
+            .duration,
+        Duration::from_secs(602)
+    );
+
+    let msg_delay = json!({
+        "error": {
+            "message": "Individual quota reached. Resets in 45m10s.",
+            "details": [{ "reason": "QUOTA_RECIPE_EXHAUSTED" }]
+        }
+    })
+    .to_string();
+    assert_eq!(
+        parse_quota_exhaustion(429, &msg_delay, now_wall)
+            .expect("resets in message")
+            .duration,
+        Duration::from_secs(2_710)
+    );
+
+    let no_delay = json!({
+        "error": { "details": [{ "reason": "QUOTA_EXHAUSTED" }] }
+    })
+    .to_string();
+    assert_eq!(
+        parse_quota_exhaustion(429, &no_delay, now_wall)
+            .expect("default fallback")
+            .duration,
+        DEFAULT_HARD_QUOTA_COOLDOWN
+    );
+
+    // 5. RATE_LIMIT_EXCEEDED (<5m ignored, >=5m tracked) and MODEL_CAPACITY_EXHAUSTED ignored.
+    let short_rl = json!({
+        "error": {
+            "details": [
+                { "reason": "RATE_LIMIT_EXCEEDED" },
+                { "retryDelay": "120s" }
+            ]
+        }
+    })
+    .to_string();
+    assert!(parse_quota_exhaustion(429, &short_rl, now_wall).is_none());
+
+    let long_rl = json!({
+        "error": {
+            "details": [
+                { "reason": "RATE_LIMIT_EXCEEDED" },
+                { "retryDelay": "300s" }
+            ]
+        }
+    })
+    .to_string();
+    assert_eq!(
+        parse_quota_exhaustion(429, &long_rl, now_wall)
+            .expect("long rate limit")
+            .duration,
+        Duration::from_secs(300)
+    );
+
+    let capacity = json!({
+        "error": {
+            "details": [
+                { "reason": "MODEL_CAPACITY_EXHAUSTED" },
+                { "retryDelay": "600s" }
+            ]
+        }
+    })
+    .to_string();
+    assert!(parse_quota_exhaustion(429, &capacity, now_wall).is_none());
+
+    // 6. Non-429 and non-ASCII timestamp strings never match or panic.
+    assert!(parse_quota_exhaustion(503, &real_body, now_wall).is_none());
+    let utf8_ts = json!({
+        "error": {
+            "details": [{
+                "reason": "QUOTA_EXHAUSTED",
+                "metadata": { "quotaResetTimeStamp": "éééééééééééééééééééé" }
+            }]
+        }
+    })
+    .to_string();
+    assert_eq!(
+        parse_quota_exhaustion(429, &utf8_ts, SystemTime::now())
+            .expect("utf8 fallback")
+            .duration,
+        DEFAULT_HARD_QUOTA_COOLDOWN
+    );
+
+    // 7. Review fixes: JSON rejections never fall through to text fallback; error arrays unwrap;
+    //    word-boundary matching ignores compound tokens; compound spaces / µs / strict RFC3339.
+    let short_rl_tricky_msg = json!({
+        "error": {
+            "message": "QUOTA_EXHAUSTED mentioned in hint text",
+            "details": [
+                { "reason": "RATE_LIMIT_EXCEEDED" },
+                { "retryDelay": "30s" }
+            ]
+        }
+    })
+    .to_string();
+    assert!(parse_quota_exhaustion(429, &short_rl_tricky_msg, now_wall).is_none());
+
+    // Escaped past RFC3339 timestamp inside valid JSON stays rejected.
+    let escaped_past = r#"{"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetTimeStamp":"2020-01-01T00\u003a00\u003a00Z"}}]}}"#;
+    assert!(parse_quota_exhaustion(429, escaped_past, now_wall).is_none());
+
+    // Unrecognized reason with past metadata timestamp does NOT fall through to 15m default.
+    let unknown_reason_past_ts = json!({
+        "error": {
+            "message": "Individual quota reached.",
+            "details": [{
+                "reason": "CUSTOM_SUB_REASON",
+                "metadata": { "quotaResetTimeStamp": "2020-01-01T00:00:00Z" }
+            }]
+        }
+    })
+    .to_string();
+    assert!(parse_quota_exhaustion(429, &unknown_reason_past_ts, now_wall).is_none());
+
+    // Google JSON error array unwraps cleanly (both compound delay and spaced "Resets in 1h 30m").
+    let array_ok = json!([{
+        "error": {
+            "code": 429,
+            "message": "Individual quota reached. Resets in 1h 30m.",
+            "details": [{ "reason": "QUOTA_EXHAUSTED" }]
+        }
+    }])
+    .to_string();
+    assert_eq!(
+        parse_quota_exhaustion(429, &array_ok, now_wall)
+            .expect("array unwrap + spaced duration")
+            .duration,
+        Duration::from_secs(5_400)
+    );
+    let array_delay = json!([{
+        "error": {
+            "code": 429,
+            "details": [{
+                "reason": "QUOTA_EXHAUSTED",
+                "metadata": { "quotaResetDelay": "2h" }
+            }]
+        }
+    }])
+    .to_string();
+    assert_eq!(
+        parse_quota_exhaustion(429, &array_delay, now_wall)
+            .expect("array unwrap + quotaResetDelay")
+            .duration,
+        Duration::from_secs(7_200)
+    );
+
+    // Compound token in non-JSON text fallback must NOT false-positive.
+    assert!(parse_quota_exhaustion(429, "TPU_EXECUTE_ERROR_QUOTA_EXHAUSTED", now_wall).is_none());
+
+    // Strict RFC3339 rejects empty fraction and non-digit timezone components.
+    assert!(crate::quota::parse_rfc3339_system_time("2026-12-29T04:37:57.Z").is_none());
+    assert!(crate::quota::parse_rfc3339_system_time("2026-12-29T04:37:57+-1:-5").is_none());
+    assert!(crate::quota::parse_rfc3339_system_time("2026-+1-+2T+0:+0:+0Z").is_none());
+    assert!(crate::quota::parse_rfc3339_system_time("2026-12-29T04:37:57.500Z").is_some());
+
+    // Go duration with Unicode micro sign (µs) parses cleanly (below 5m threshold -> None for RATE_LIMIT_EXCEEDED).
+    let micro_rl = json!({
+        "error": {
+            "details": [
+                { "reason": "RATE_LIMIT_EXCEEDED" },
+                { "retryDelay": "500µs" }
+            ]
+        }
+    })
+    .to_string();
+    assert!(parse_quota_exhaustion(429, &micro_rl, now_wall).is_none());
+}
+
+#[test]
+fn passive_quota_bucket_cooldown_fails_over_immediately_and_clears_on_success_or_disable() {
+    use crate::abi::METHOD_PLUGIN_RECONFIGURE;
+
+    let rt = PluginRuntime::default();
+    let reg_on = json!({
+        "config_yaml": BASE64.encode(b"sticky_session_scheduler: true\nshare_quota_bucket_cooldown: true\nprefer_isolated_proxy_auths: true\n"),
+        "schema_version": 15,
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&reg_on).expect("encode"),
+    );
+
+    rt.with_advisor(|a| {
+        a.set_isolation_profiles_for_test(vec![
+            make_profile("ag-1", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-2", "antigravity", true, false, 0, "isolated"),
+        ]);
+    });
+
+    let cands = json!([
+        {"ID": "ag-1", "Provider": "antigravity", "Priority": 0},
+        {"ID": "ag-2", "Provider": "antigravity", "Priority": 0}
+    ]);
+    let pick = |sid: &str, model: &str, candidates: Value| -> Value {
+        let req = json!({
+            "Provider": "antigravity",
+            "Providers": ["antigravity"],
+            "Model": model,
+            "Options": { "Headers": { "X-Session-Id": [sid] } },
+            "Candidates": candidates,
+        });
+        decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_SCHEDULER_PICK,
+            &serde_json::to_vec(&req).expect("encode"),
+        ))
+    };
+
+    // Bind session to first auth (`bound`).
+    let first = pick("q-sess", "gemini-4-hydrogen-medium", cands.clone())["result"]["AuthID"]
+        .as_str()
+        .expect("bound")
+        .to_string();
+    let other = if first == "ag-1" { "ag-2" } else { "ag-1" }.to_string();
+
+    // Report 429 QUOTA_EXHAUSTED on `gemini-4-hydrogen-medium` for `first` (with 2h delay).
+    let body_2h = json!({
+        "error": {
+            "code": 429,
+            "message": "Individual quota reached. Resets in 2h.",
+            "details": [{
+                "reason": "QUOTA_EXHAUSTED",
+                "metadata": {
+                    "model": "gemini-4-hydrogen-medium",
+                    "quotaResetDelay": "2h"
+                }
+            }]
+        }
+    })
+    .to_string();
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-4-hydrogen-medium",
+            "AuthID": first,
+            "Failed": true,
+            "Failure": { "StatusCode": 429, "Body": body_2h }
+        }))
+        .expect("encode"),
+    );
+
+    // Same session switching to sibling model `gemini-helium-xhigh` bypasses `first` immediately (0 extra 429)!
+    let switched = pick("q-sess", "gemini-helium-xhigh", cands.clone());
+    assert_eq!(switched["result"]["Handled"], true);
+    assert_eq!(switched["result"]["AuthID"], other);
+    assert_eq!(rt.with_advisor(|a| a.total_quota_bucket_avoided), 1);
+
+    // New session on `gemini-helium-high` also skips `first`.
+    let new_sess = pick("q-sess-2", "gemini-helium-high", cands.clone());
+    assert_eq!(new_sess["result"]["AuthID"], other);
+
+    // Independent bucket (`claude-opus-5-5-high` / `gemini-4-neon-xhigh`) is NOT affected.
+    let claude_sess = pick("q-claude", "claude-opus-5-5-high", cands.clone());
+    assert_eq!(claude_sess["result"]["Handled"], true);
+    assert_eq!(
+        rt.with_advisor(|a| a.quota_bucket_snapshot(std::time::Instant::now()).active_exhausted_entries),
+        1
+    );
+
+    // Exhaust `other` as well, with a SHORTER 30m reset -> all exhausted fallback picks soonest-resetting (`other`).
+    let body_30m = json!({
+        "error": {
+            "details": [{
+                "reason": "QUOTA_EXHAUSTED",
+                "metadata": { "quotaResetDelay": "30m" }
+            }]
+        }
+    })
+    .to_string();
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-helium-medium",
+            "AuthID": other,
+            "Failed": true,
+            "Failure": { "StatusCode": 429, "Body": body_30m }
+        }))
+        .expect("encode"),
+    );
+    let fallback_pick = pick("q-all-exhausted", "gemini-helium-xhigh", cands.clone());
+    assert_eq!(fallback_pick["result"]["Handled"], true);
+    assert_eq!(fallback_pick["result"]["AuthID"], other);
+
+    // Unrelated reconfigure preserving `share_quota_bucket_cooldown: true` keeps active entries.
+    let reconf_keep = json!({
+        "config_yaml": BASE64.encode(b"sticky_session_scheduler: true\nshare_quota_bucket_cooldown: true\nsticky_session_ttl_sec: 7200\n"),
+        "schema_version": 15,
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_RECONFIGURE,
+        &serde_json::to_vec(&reconf_keep).expect("encode"),
+    );
+    assert_eq!(
+        rt.with_advisor(|a| a.quota_bucket_snapshot(std::time::Instant::now()).active_exhausted_entries),
+        2
+    );
+
+    // Status endpoint reports quota_buckets metrics.
+    let status_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_MANAGEMENT_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Method": "GET",
+            "Path": "/v0/management/agy-bridge/status"
+        }))
+        .expect("encode"),
+    ));
+    let body_bytes = BASE64
+        .decode(status_env["result"]["Body"].as_str().expect("status body"))
+        .expect("decode");
+    let status: Value = serde_json::from_slice(&body_bytes).expect("json");
+    assert_eq!(status["quota_buckets"]["enabled"], true);
+    assert_eq!(status["quota_buckets"]["active_exhausted_entries"], 2);
+    assert_eq!(status["quota_buckets"]["active_exhausted_auths"], 2);
+    assert_eq!(status["quota_buckets"]["recorded"], 2);
+    // Only the sticky bypass on `q-sess` actually changed the winner; `q-sess-2` would already
+    // have preferred `other` because `first` had a recent 429 failure penalty.
+    assert_eq!(status["quota_buckets"]["avoided"], 1);
+
+    // An older in-flight request (`RequestedAt` before the 429) must NOT clear the cooldown.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-helium-xhigh",
+            "AuthID": first,
+            "RequestedAt": "2020-01-01T00:00:00Z",
+            "Failed": false
+        }))
+        .expect("encode"),
+    );
+    assert_eq!(
+        rt.with_advisor(|a| a.quota_bucket_snapshot(std::time::Instant::now()).active_exhausted_entries),
+        2
+    );
+    assert_eq!(rt.with_advisor(|a| a.total_quota_bucket_cleared), 0);
+
+    // A tracked request started BEFORE the 429 (by RequestID) also must NOT clear the cooldown.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_REQUEST_INTERCEPT_AFTER,
+        &serde_json::to_vec(&json!({
+            "RequestID": "inflight-pre-429",
+            "ToFormat": "antigravity",
+            "Metadata": { "selected_auth_id": first }
+        }))
+        .expect("encode"),
+    );
+    // Record a fresh 429 AFTER `inflight-pre-429` started (slightly longer delay so entry updates).
+    let body_3h = json!({
+        "error": {
+            "details": [{
+                "reason": "QUOTA_EXHAUSTED",
+                "metadata": { "quotaResetDelay": "3h" }
+            }]
+        }
+    })
+    .to_string();
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-4-hydrogen-medium",
+            "AuthID": first,
+            "Failed": true,
+            "Failure": { "StatusCode": 429, "Body": body_3h }
+        }))
+        .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "RequestID": "inflight-pre-429",
+            "Provider": "antigravity",
+            "Model": "gemini-helium-xhigh",
+            "AuthID": first,
+            "Failed": false
+        }))
+        .expect("encode"),
+    );
+    assert_eq!(
+        rt.with_advisor(|a| a.quota_bucket_snapshot(std::time::Instant::now()).active_exhausted_entries),
+        2
+    );
+    assert_eq!(rt.with_advisor(|a| a.total_quota_bucket_cleared), 0);
+
+    // A fresh request started AFTER the 429 clears `first`'s bucket cooldown immediately.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-helium-xhigh",
+            "AuthID": first,
+            "RequestedAt": "2099-01-01T00:00:00Z",
+            "Failed": false
+        }))
+        .expect("encode"),
+    );
+    assert_eq!(
+        rt.with_advisor(|a| a.quota_bucket_snapshot(std::time::Instant::now()).active_exhausted_entries),
+        1
+    );
+    assert_eq!(rt.with_advisor(|a| a.total_quota_bucket_cleared), 1);
+
+    // Disabling `share_quota_bucket_cooldown` clears remaining cooldowns cleanly.
+    let reconf_off = json!({
+        "config_yaml": BASE64.encode(b"sticky_session_scheduler: true\nshare_quota_bucket_cooldown: false\n"),
+        "schema_version": 15,
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_RECONFIGURE,
+        &serde_json::to_vec(&reconf_off).expect("encode"),
+    );
+    assert_eq!(
+        rt.with_advisor(|a| a.quota_bucket_snapshot(std::time::Instant::now()).active_exhausted_entries),
+        0
+    );
+}
+
+#[test]
+fn quota_bucket_mixed_provider_bypass_and_advisor_mode_and_expiry() {
+    let rt = PluginRuntime::default();
+    let reg = json!({
+        "config_yaml": BASE64.encode(b"sticky_session_scheduler: true\nshare_quota_bucket_cooldown: true\n"),
+        "schema_version": 15,
+    });
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&reg).expect("encode"),
+    );
+    rt.with_advisor(|a| {
+        a.set_isolation_profiles_for_test(vec![make_profile(
+            "ag-1",
+            "antigravity",
+            true,
+            false,
+            0,
+            "isolated",
+        )]);
+    });
+
+    // Bind sticky session to `ag-1`.
+    let b0 = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-4-hydrogen-medium",
+            "Options": { "Headers": { "X-Session-Id": ["mix-q"] } },
+            "Candidates": [{ "ID": "ag-1", "Provider": "antigravity", "Priority": 0 }]
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(b0["result"]["AuthID"], "ag-1");
+
+    // Exhaust `ag-1` on `gemini-4-hydrogen-medium`.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-4-hydrogen-medium",
+            "AuthID": "ag-1",
+            "Failed": true,
+            "Failure": {
+                "StatusCode": 429,
+                "Body": json!({"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"1h"}}]}}).to_string()
+            }
+        }))
+        .expect("encode"),
+    );
+
+    // Mixed route where only `ag-1` is Antigravity and `gcli-1` is healthy -> bypasses exhausted `ag-1` to `gcli-1`.
+    let b1 = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-helium-xhigh",
+            "Options": { "Headers": { "X-Session-Id": ["mix-q"] } },
+            "Candidates": [
+                { "ID": "ag-1", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "gcli-1", "Provider": "gemini-cli", "Priority": 0 }
+            ]
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(b1["result"]["Handled"], true);
+    assert_eq!(b1["result"]["AuthID"], "gcli-1");
+
+    // Asymmetric mixed-route fallback: bound `ag-1` already dropped from candidates by CPA,
+    // remaining `ag-2` is quota-exhausted, healthy `gcli-1` is present -> falls through to `gcli-1`.
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-4-hydrogen-medium",
+            "Options": { "Headers": { "X-Session-Id": ["mix-asym"] } },
+            "Candidates": [{ "ID": "ag-1", "Provider": "antigravity", "Priority": 0 }]
+        }))
+        .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-4-hydrogen-medium",
+            "AuthID": "ag-2",
+            "Failed": true,
+            "Failure": {
+                "StatusCode": 429,
+                "Body": json!({"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"1h"}}]}}).to_string()
+            }
+        }))
+        .expect("encode"),
+    );
+    let b_asym = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-helium-xhigh",
+            "Options": { "Headers": { "X-Session-Id": ["mix-asym"] } },
+            "Candidates": [
+                { "ID": "ag-2", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "gcli-1", "Provider": "gemini-cli", "Priority": 0 }
+            ]
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(b_asym["result"]["Handled"], true);
+    assert_eq!(b_asym["result"]["AuthID"], "gcli-1");
+
+    // `countTokens` bypass prefers healthy same-provider `ag-2` over `gcli-1` on mixed routes.
+    rt.with_advisor(|a| a.expire_quota_cooldown_for_test("ag-2", "gemini-helium-xhigh"));
+    let ct_mixed = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-helium-xhigh",
+            "Options": {
+                "Headers": { "X-Session-Id": ["mix-q"] },
+                "Metadata": { "_count_tokens_operation": true }
+            },
+            "Candidates": [
+                { "ID": "ag-1", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "ag-2", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "gcli-1", "Provider": "gemini-cli", "Priority": 0 }
+            ]
+        }))
+        .expect("encode"),
+    ));
+    // Re-bind check: `mix-q` was already rebound to `gcli-1`, so `countTokens` stays on `gcli-1`.
+    assert_eq!(ct_mixed["result"]["AuthID"], "gcli-1");
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-4-hydrogen-medium",
+            "Options": { "Headers": { "X-Session-Id": ["mix-ct"] } },
+            "Candidates": [{ "ID": "ag-1", "Provider": "antigravity", "Priority": 0 }]
+        }))
+        .expect("encode"),
+    );
+    let ct_same = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-helium-xhigh",
+            "Options": {
+                "Headers": { "X-Session-Id": ["mix-ct"] },
+                "Metadata": { "_count_tokens_operation": true }
+            },
+            "Candidates": [
+                { "ID": "ag-1", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "ag-2", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "gcli-1", "Provider": "gemini-cli", "Priority": 0 }
+            ]
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(ct_same["result"]["AuthID"], "ag-2");
+
+    // Expiry removes the bucket entry cleanly.
+    rt.with_advisor(|a| a.expire_quota_cooldown_for_test("ag-1", "gemini-helium-xhigh"));
+    assert_eq!(
+        rt.with_advisor(|a| a.quota_bucket_snapshot(std::time::Instant::now()).active_exhausted_entries),
+        0
+    );
+
+    // Non-sticky advisor mode (`sticky_session_scheduler: false`) respects shared quota bucket,
+    // excludes proxy-blocked tier-0 auths even when isolated auths are exhausted, and increments
+    // `avoided` only when quota avoidance actually changes the winner.
+    let rt_adv = PluginRuntime::default();
+    rt_adv.with_advisor(|a| {
+        a.set_isolation_profiles_for_test(vec![
+            make_profile("ag-1", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-2", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-blocked", "antigravity", false, false, 0, "missing_proxy"),
+        ]);
+    });
+    // Exhaust `ag-1` on `gemini-4-neon-high` and put 3 in-flight requests on `ag-2` (so without
+    // quota avoidance, `ag-2` scores -5500 < `ag-1`'s -5000 failure penalty).
+    for i in 0..3 {
+        let _ = dispatch_with_runtime(
+            &rt_adv,
+            METHOD_REQUEST_INTERCEPT_AFTER,
+            &serde_json::to_vec(&json!({
+                "RequestID": format!("adv-load-{i}"),
+                "ToFormat": "antigravity",
+                "Metadata": { "selected_auth_id": "ag-2" }
+            }))
+            .expect("encode"),
+        );
+    }
+    let _ = dispatch_with_runtime(
+        &rt_adv,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-4-neon-high",
+            "AuthID": "ag-1",
+            "Failed": true,
+            "Failure": {
+                "StatusCode": 429,
+                "Body": json!({"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"1h"}}]}}).to_string()
+            }
+        }))
+        .expect("encode"),
+    );
+    let adv_pick = decode_envelope(&dispatch_with_runtime(
+        &rt_adv,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-4-neon-xhigh",
+            "Candidates": [
+                { "ID": "ag-1", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "ag-2", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "ag-blocked", "Provider": "antigravity", "Priority": 0 }
+            ]
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(adv_pick["result"]["Handled"], true);
+    assert_eq!(adv_pick["result"]["AuthID"], "ag-2");
+    assert_eq!(adv_pick["result"]["ExcludeCandidates"], json!(["ag-blocked"]));
+    assert_eq!(rt_adv.with_advisor(|a| a.total_quota_bucket_avoided), 1);
+
+    // When both isolated auths are exhausted and only a proxy-blocked tier-0 auth remains healthy,
+    // advisor mode still excludes `ag-blocked` instead of steering onto an avoidable 503.
+    let _ = dispatch_with_runtime(
+        &rt_adv,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-4-neon-low",
+            "AuthID": "ag-2",
+            "Failed": true,
+            "Failure": {
+                "StatusCode": 429,
+                "Body": json!({"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"30m"}}]}}).to_string()
+            }
+        }))
+        .expect("encode"),
+    );
+    let adv_no_tier0 = decode_envelope(&dispatch_with_runtime(
+        &rt_adv,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-4-neon-xhigh",
+            "Candidates": [
+                { "ID": "ag-1", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "ag-2", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "ag-blocked", "Provider": "antigravity", "Priority": 0 }
+            ]
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(adv_no_tier0["result"]["Handled"], true);
+    assert_eq!(adv_no_tier0["result"]["AuthID"], "ag-2");
+    assert_eq!(adv_no_tier0["result"]["ExcludeCandidates"], json!(["ag-blocked"]));
+}

@@ -593,10 +593,18 @@ pub struct SessionBindingOutcomeEvent {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct UsageRecord {
+    #[serde(rename = "RequestID", default)]
+    pub request_id: String,
     #[serde(rename = "SelectionID", default)]
     pub selection_id: String,
+    #[serde(rename = "Provider", default)]
+    pub provider: String,
+    #[serde(rename = "Model", default)]
+    pub model: String,
     #[serde(rename = "AuthID", default)]
     pub auth_id: String,
+    #[serde(rename = "RequestedAt", default)]
+    pub requested_at: String,
     #[serde(rename = "Failed", default)]
     pub failed: bool,
     #[serde(rename = "Failure", default)]
@@ -607,6 +615,8 @@ pub struct UsageRecord {
 pub struct UsageFailure {
     #[serde(rename = "StatusCode", default)]
     pub status_code: i32,
+    #[serde(rename = "Body", default)]
+    pub body: String,
 }
 
 // ---------------------------------------------------------------------------
