@@ -17,7 +17,10 @@ use crate::abi::{
     SessionBindingOutcomeEvent, UsageRecord, header_first, host_call_json, host_log,
 };
 use crate::config::PluginConfig;
-use crate::quota::{antigravity_quota_bucket, parse_quota_exhaustion, parse_rfc3339_system_time};
+use crate::quota::{
+    CdsSeedEntry, CdsSeedReport, antigravity_quota_bucket, parse_quota_exhaustion,
+    parse_rfc3339_system_time,
+};
 
 const ACTIVE_REQUEST_TTL: Duration = Duration::from_secs(30 * 60);
 const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -98,6 +101,10 @@ pub struct QuotaBucketSnapshot {
     pub recorded: u64,
     pub avoided: u64,
     pub cleared: u64,
+    pub cds_seeded: u64,
+    pub cds_files_scanned: usize,
+    pub cds_dirs: Vec<String>,
+    pub cds_last_error: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -260,6 +267,14 @@ pub struct AdvisorState {
     pub total_quota_bucket_recorded: u64,
     pub total_quota_bucket_avoided: u64,
     pub total_quota_bucket_cleared: u64,
+    pub total_quota_cds_seeded: u64,
+    pub last_cds_files_scanned: usize,
+    pub last_cds_dirs: Vec<String>,
+    pub last_cds_error: Option<String>,
+    cds_seed_generation: u64,
+    cds_seed_done: bool,
+    cds_seed_in_flight: bool,
+    cds_seed_last_failed_at: Option<Instant>,
 }
 
 impl Default for AdvisorState {
@@ -295,6 +310,14 @@ impl Default for AdvisorState {
             total_quota_bucket_recorded: 0,
             total_quota_bucket_avoided: 0,
             total_quota_bucket_cleared: 0,
+            total_quota_cds_seeded: 0,
+            last_cds_files_scanned: 0,
+            last_cds_dirs: Vec::new(),
+            last_cds_error: None,
+            cds_seed_generation: 0,
+            cds_seed_done: false,
+            cds_seed_in_flight: false,
+            cds_seed_last_failed_at: None,
         }
     }
 }
@@ -320,7 +343,96 @@ impl AdvisorState {
     pub fn sync_quota_config(&mut self, cfg: &PluginConfig) {
         if !cfg.share_quota_bucket_cooldown {
             self.quota_cooldowns.clear();
+            self.cds_seed_generation = self.cds_seed_generation.wrapping_add(1);
+            self.cds_seed_done = false;
+            self.cds_seed_in_flight = false;
+            self.cds_seed_last_failed_at = None;
+            self.last_cds_files_scanned = 0;
+            self.last_cds_dirs.clear();
+            self.last_cds_error = None;
+            return;
         }
+        if !cfg.seed_quota_from_cds {
+            self.cds_seed_generation = self.cds_seed_generation.wrapping_add(1);
+            self.cds_seed_done = false;
+            self.cds_seed_in_flight = false;
+            self.cds_seed_last_failed_at = None;
+            self.last_cds_error = None;
+        }
+    }
+
+    pub fn mark_cds_seed_needed(&mut self) {
+        self.cds_seed_generation = self.cds_seed_generation.wrapping_add(1);
+        self.cds_seed_done = false;
+        self.cds_seed_in_flight = false;
+        self.cds_seed_last_failed_at = None;
+    }
+
+    pub fn begin_cds_seed(&mut self, cfg: &PluginConfig, force: bool, now: Instant) -> Option<u64> {
+        if !cfg.share_quota_bucket_cooldown || !cfg.seed_quota_from_cds || self.cds_seed_in_flight {
+            return None;
+        }
+        if !force {
+            if self.cds_seed_done {
+                return None;
+            }
+            if self
+                .cds_seed_last_failed_at
+                .is_some_and(|ts| now.saturating_duration_since(ts) < ISOLATION_ERROR_BACKOFF)
+            {
+                return None;
+            }
+        }
+        self.cds_seed_in_flight = true;
+        Some(self.cds_seed_generation)
+    }
+
+    pub fn finish_cds_seed_aborted(&mut self, expected_gen: u64, now: Instant) {
+        if self.cds_seed_generation == expected_gen {
+            self.cds_seed_in_flight = false;
+            self.cds_seed_last_failed_at = Some(now);
+        }
+    }
+
+    pub fn apply_cds_seed_report(
+        &mut self,
+        expected_gen: u64,
+        cfg: &PluginConfig,
+        report: CdsSeedReport,
+        now: Instant,
+        now_wall: SystemTime,
+    ) -> bool {
+        if self.cds_seed_generation != expected_gen {
+            return false;
+        }
+        self.cds_seed_in_flight = false;
+        if !cfg.share_quota_bucket_cooldown || !cfg.seed_quota_from_cds {
+            return false;
+        }
+        self.cds_seed_done = true;
+        self.cds_seed_last_failed_at = None;
+        self.last_cds_files_scanned = report.files_scanned;
+        self.last_cds_dirs = report.searched_dirs;
+        self.last_cds_error = report.last_error;
+
+        for CdsSeedEntry {
+            auth_id,
+            bucket,
+            reset_wall,
+            recorded_wall,
+        } in report.entries
+        {
+            let Ok(remaining) = reset_wall.duration_since(now_wall) else {
+                continue;
+            };
+            let Some(reset_at) = now.checked_add(remaining) else {
+                continue;
+            };
+            if self.record_quota_bucket_cooldown(&auth_id, bucket, reset_at, now, recorded_wall) {
+                self.total_quota_cds_seeded = self.total_quota_cds_seeded.saturating_add(1);
+            }
+        }
+        true
     }
 
     pub fn quota_bucket_snapshot(&self, now: Instant) -> QuotaBucketSnapshot {
@@ -339,6 +451,10 @@ impl AdvisorState {
             recorded: self.total_quota_bucket_recorded,
             avoided: self.total_quota_bucket_avoided,
             cleared: self.total_quota_bucket_cleared,
+            cds_seeded: self.total_quota_cds_seeded,
+            cds_files_scanned: self.last_cds_files_scanned,
+            cds_dirs: self.last_cds_dirs.clone(),
+            cds_last_error: self.last_cds_error.clone(),
         }
     }
 
@@ -378,8 +494,8 @@ impl AdvisorState {
         bucket: String,
         reset_at: Instant,
         now: Instant,
-        now_wall: SystemTime,
-    ) {
+        recorded_wall: SystemTime,
+    ) -> bool {
         let cap = self.auth_stats_cap();
         if !self.quota_cooldowns.contains_key(auth_id) && self.quota_cooldowns.len() >= cap {
             self.quota_cooldowns.retain(|_, buckets| {
@@ -408,20 +524,32 @@ impl AdvisorState {
         {
             buckets.remove(&oldest_key);
         }
-        let is_new_or_extended = buckets
-            .get(&bucket)
-            .is_none_or(|prev| reset_at > prev.reset_at);
-        if is_new_or_extended {
+        // Never let an older record overwrite a fresher observation, and ignore minor scan jitter
+        // (< 2s) when the entry already covers virtually the same reset timestamp.
+        let should_update = match buckets.get(&bucket) {
+            None => true,
+            Some(prev) => {
+                if recorded_wall < prev.recorded_wall {
+                    false
+                } else {
+                    reset_at > prev.reset_at.checked_add(Duration::from_secs(2)).unwrap_or(prev.reset_at)
+                        || (recorded_wall > prev.recorded_wall && reset_at > prev.reset_at)
+                }
+            }
+        };
+        if should_update {
             buckets.insert(
                 bucket,
                 QuotaBucketEntry {
                     reset_at,
                     recorded_at: now,
-                    recorded_wall: now_wall,
+                    recorded_wall,
                 },
             );
             self.total_quota_bucket_recorded = self.total_quota_bucket_recorded.saturating_add(1);
+            return true;
         }
+        false
     }
 
     fn clear_quota_bucket_cooldown_if_fresh(

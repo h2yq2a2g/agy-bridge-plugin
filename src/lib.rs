@@ -164,6 +164,8 @@ impl PluginRuntime {
             "sticky_session_subagents": parsed.sticky_session_subagents,
             "sticky_max_failover_hops": parsed.sticky_max_failover_hops,
             "share_quota_bucket_cooldown": parsed.share_quota_bucket_cooldown,
+            "seed_quota_from_cds": parsed.seed_quota_from_cds,
+            "cooldown_state_dir_configured": !parsed.cooldown_state_dir.is_empty(),
             "session_restore_enabled": !parsed.sticky_session_scheduler && effective_schema >= 16,
         });
         let registration = build_registration(host_schema_version, &parsed);
@@ -175,6 +177,7 @@ impl PluginRuntime {
         self.with_advisor(|advisor| {
             advisor.sync_sticky_config(&active_cfg);
             advisor.sync_quota_config(&active_cfg);
+            advisor.mark_cds_seed_needed();
             advisor.invalidate_isolation_cache();
         });
         self.with_restore(|restore| restore.configure(&active_cfg, effective_schema));
@@ -189,6 +192,7 @@ impl PluginRuntime {
         self.negotiated_schema
             .store(effective_schema, Ordering::Release);
         self.thinking_catalog().invalidate();
+        self.seed_quota_from_cds_if_needed(false);
 
         host_log(
             "info",
@@ -292,6 +296,9 @@ impl PluginRuntime {
 
     pub(crate) fn handle_scheduler_pick(&self, req: &SchedulerPickRequest) -> SchedulerPickResponse {
         let cfg = self.config_snapshot();
+        if cfg.share_quota_bucket_cooldown && cfg.seed_quota_from_cds {
+            self.seed_quota_from_cds_if_needed(false);
+        }
         if cfg.sticky_session_scheduler {
             let needs_isolation = cfg.prefer_isolated_proxy_auths
                 || cfg.block_unproxied_antigravity_auths
@@ -378,6 +385,93 @@ impl PluginRuntime {
             start_gen,
             &missing_ids,
         );
+    }
+
+    pub(crate) fn seed_quota_from_cds_if_needed(&self, force: bool) {
+        struct CdsSeedGuard<'a> {
+            rt: &'a PluginRuntime,
+            expected_gen: u64,
+            done: bool,
+        }
+        impl Drop for CdsSeedGuard<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.rt.with_advisor(|advisor| {
+                        advisor.finish_cds_seed_aborted(self.expected_gen, Instant::now());
+                    });
+                }
+            }
+        }
+
+        let cfg = self.config_snapshot();
+        if !cfg.share_quota_bucket_cooldown || !cfg.seed_quota_from_cds {
+            return;
+        }
+        let start_now = Instant::now();
+        let Some(expected_gen) =
+            self.with_advisor(|advisor| advisor.begin_cds_seed(&cfg, force, start_now))
+        else {
+            return;
+        };
+        let mut seed_guard = CdsSeedGuard {
+            rt: self,
+            expected_gen,
+            done: false,
+        };
+
+        let mut auth_paths: Vec<String> = {
+            let guard = self
+                .isolation_refresh
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .file_meta
+                .values()
+                .filter(|m| !m.path.trim().is_empty())
+                .map(|m| m.path.clone())
+                .collect()
+        };
+        if auth_paths.is_empty() && cfg.cooldown_state_dir.is_empty() && has_host_api()
+            && let Ok(list) = crate::abi::host_call_json::<_, crate::abi::HostAuthListResponse>(
+                crate::abi::METHOD_HOST_AUTH_LIST,
+                &serde_json::json!({}),
+            )
+        {
+            auth_paths = list
+                .files
+                .into_iter()
+                .filter(|f| !f.path.trim().is_empty())
+                .map(|f| f.path)
+                .collect();
+        }
+        if auth_paths.is_empty() && cfg.cooldown_state_dir.is_empty() {
+            // Host has not populated auth paths yet (backoff 15s via CdsSeedGuard::drop).
+            return;
+        }
+        let dirs = crate::quota::discover_cds_dirs(&cfg.cooldown_state_dir, &auth_paths);
+        // Capture wall and monotonic timestamps together AFTER scanning so scan duration never inflates `reset_at`.
+        let scan_wall = std::time::SystemTime::now();
+        let report = crate::quota::scan_cds_dirs(&dirs, scan_wall);
+        let apply_now = Instant::now();
+        let apply_wall = std::time::SystemTime::now();
+        let seeded_count = report.entries.len();
+        let scanned_files = report.files_scanned;
+        let searched_dirs = report.searched_dirs.clone();
+        let live_cfg = self.config_snapshot();
+        let applied = self.with_advisor(|advisor| {
+            advisor.apply_cds_seed_report(expected_gen, &live_cfg, report, apply_now, apply_wall)
+        });
+        seed_guard.done = true;
+        if applied && (scanned_files > 0 || seeded_count > 0) {
+            host_log(
+                "info",
+                &format!(
+                    "{PLUGIN_NAME}: seeded {seeded_count} active quota-bucket record(s) from {scanned_files} .cds file(s) (read-only)"
+                ),
+                Some(json!({ "dirs": searched_dirs })),
+            );
+        }
     }
 
     pub fn refresh_isolation_profiles_for_status(
@@ -495,6 +589,10 @@ impl PluginRuntime {
                     )
                 });
                 drop(old_map);
+                // Release `refresh_guard` BEFORE scanning `.cds` so `file_meta` is committed and
+                // concurrent cold-start waiters are never stalled by disk I/O.
+                drop(refresh_guard);
+                self.seed_quota_from_cds_if_needed(false);
                 Some(profiles)
             }
             Err(_) => {

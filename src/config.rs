@@ -72,6 +72,15 @@ pub struct PluginConfig {
     /// in RAM, avoiding repeated 429 probes with zero extra outbound RPCs.
     pub share_quota_bucket_cooldown: bool,
 
+    /// Read-only startup seeding: scan CLIProxyAPI `.cds` cooldown files (when
+    /// `save-cooldown-status: true`) to pre-populate shared quota buckets in RAM across restarts.
+    /// Never modifies, creates, or deletes `.cds` files.
+    pub seed_quota_from_cds: bool,
+
+    /// Optional explicit directory containing CLIProxyAPI `.cds` cooldown files when stored
+    /// outside the auth directory. Leave empty for automatic read-only discovery from auth paths.
+    pub cooldown_state_dir: String,
+
     /// Optional local JSON file path for persisting Schema v16 `session_binding_restorer`
     /// opaque session hints across CLIProxyAPI restarts (used when `sticky_session_scheduler`
     /// is `false`). Leave empty to keep restore hints in memory only.
@@ -95,6 +104,8 @@ impl Default for PluginConfig {
             sticky_session_subagents: false,
             sticky_max_failover_hops: 0,
             share_quota_bucket_cooldown: true,
+            seed_quota_from_cds: true,
+            cooldown_state_dir: String::new(),
             session_restore_state_path: String::new(),
         }
     }
@@ -117,6 +128,7 @@ impl PluginConfig {
             parsed.max_in_flight_per_auth = 1;
         }
         parsed.thinking_catalog_url = parsed.thinking_catalog_url.trim().to_string();
+        parsed.cooldown_state_dir = parsed.cooldown_state_dir.trim().to_string();
         parsed.session_restore_state_path = parsed.session_restore_state_path.trim().to_string();
         if parsed.thinking_catalog_refresh_sec == 0 {
             parsed.thinking_catalog_refresh_sec = 10_800;
@@ -252,6 +264,20 @@ pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRe
                     default: Some(json!(true)),
                     enum_values: Vec::new(),
                     description: "Passively share Antigravity 429 QUOTA_EXHAUSTED cooldowns across model variants in the same quota bucket (e.g. gemini-4-hydrogen & gemini-helium, effort suffixes) in RAM with zero extra Google probes.".to_string(),
+                },
+                ConfigField {
+                    name: "seed_quota_from_cds".to_string(),
+                    field_type: "boolean".to_string(),
+                    default: Some(json!(true)),
+                    enum_values: Vec::new(),
+                    description: "Read-only: seed shared quota buckets from CLIProxyAPI .cds cooldown files on startup/reload (never writes or deletes .cds files).".to_string(),
+                },
+                ConfigField {
+                    name: "cooldown_state_dir".to_string(),
+                    field_type: "string".to_string(),
+                    default: Some(json!("")),
+                    enum_values: Vec::new(),
+                    description: "Optional directory containing CPA .cds cooldown files if stored outside the auth directory (empty = auto-discover from auth paths and nearby cooldown folders).".to_string(),
                 },
                 ConfigField {
                     name: "session_restore_state_path".to_string(),

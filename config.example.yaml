@@ -99,6 +99,13 @@ plugins:
       # across model variants sharing the same quota bucket in RAM (zero extra probes to Google).
       share_quota_bucket_cooldown: true
 
+      # Read-only startup seed: read CPA .cds cooldown files (save-cooldown-status: true) to rebuild
+      # shared quota buckets immediately after restart without modifying or deleting .cds files.
+      seed_quota_from_cds: true
+
+      # Optional directory containing CPA .cds files if stored outside auth-dir (empty = auto-discover).
+      cooldown_state_dir: ""
+
       # Optional JSON file path to persist Schema v16 native session-affinity restore hints across restarts
       # (only active when sticky_session_scheduler is false; leave empty for in-memory only).
       session_restore_state_path: ""

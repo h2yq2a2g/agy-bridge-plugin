@@ -3523,7 +3523,7 @@ fn abi_v2_protobuf_segment_transport_and_go_time_codec_roundtrip() {
             .expect("v2 management status");
     assert_eq!(mgmt_segs.len(), 1);
     let status: Value = serde_json::from_slice(&mgmt_segs[0]).expect("status json");
-    assert_eq!(status["plugin"]["version"], "0.4.0");
+    assert_eq!(status["plugin"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(status["plugin"]["schema_version"], 16);
     assert!(status.get("session_restore").is_some());
     assert!(status["thinking_catalog"].get("host_catalog").is_some());
@@ -3718,4 +3718,244 @@ fn review_regressions_no_clobber_true_and_restart_sequence_reset() {
     ));
     assert!(lookup_after["result"].get("handled").is_none());
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn readonly_cds_auto_discovery_and_shared_bucket_seeding_survive_restart() {
+    use crate::quota::{discover_cds_dirs, parse_cds_bytes, scan_cds_dirs};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // 1. Parse real CPA `.cds` structure (with both model-scoped and account-wide records).
+    let now_wall = UNIX_EPOCH + Duration::from_secs(1_798_000_000);
+    let real_cds = json!({
+        "version": 1,
+        "auth_id": "antigravity-dead-1.json",
+        "provider": "antigravity",
+        "updated_at": "2026-12-23T02:51:58Z",
+        "records": [
+            {
+                "provider": "antigravity",
+                "auth_id": "antigravity-dead-1.json",
+                "status": "cooling",
+                "reason": "quota",
+                "next_retry_after": "2026-12-30T02:45:39Z",
+                "quota": {
+                    "exceeded": true,
+                    "next_recover_at": "2026-12-30T02:45:39Z"
+                },
+                "last_error": {
+                    "http_status": 429,
+                    "message": json!({
+                        "error": {
+                            "code": 429,
+                            "details": [{
+                                "reason": "QUOTA_EXHAUSTED",
+                                "metadata": {
+                                    "model": "gemini-helium-high",
+                                    "quotaResetTimeStamp": "2026-12-30T02:45:39Z"
+                                }
+                            }]
+                        }
+                    }).to_string()
+                }
+            },
+            {
+                "provider": "antigravity",
+                "auth_id": "antigravity-dead-1.json",
+                "model": "gemini-helium-high",
+                "reason": "quota",
+                "next_retry_after": "2026-12-30T02:45:39Z"
+            },
+            {
+                "provider": "codex",
+                "auth_id": "codex-skip.json",
+                "model": "gpt-6-astra",
+                "reason": "quota",
+                "next_retry_after": "2026-12-30T02:45:39Z"
+            }
+        ]
+    });
+    let parsed = parse_cds_bytes(&serde_json::to_vec(&real_cds).expect("encode"), now_wall)
+        .expect("parse cds");
+    // Deduplicated to 1 Antigravity model-scoped bucket entry; codex ignored.
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].auth_id, "antigravity-dead-1.json");
+    assert_eq!(parsed[0].bucket, "ag-gemini-hydrogen-helium");
+
+    // 1b. Review regressions:
+    // - `quota_reset_at` (reset fence) must NOT create a cooldown.
+    // - `credential_quota_propagated: true` must NOT seed a model bucket.
+    // - `last_error` with `http_status: 0` must NOT default to 429.
+    // - Expired `quota.next_recover_at` must NOT resurrect via `now_wall + delay`.
+    // - `records: null` (Go nil slice) parses cleanly as empty.
+    let reset_fence_only = json!({
+        "version": 1,
+        "auth_id": "antigravity-reset.json",
+        "provider": "antigravity",
+        "records": [
+            {
+                "model": "gemini-helium-high",
+                "quota_reset_at": "2099-12-30T02:45:39Z"
+            },
+            {
+                "model": "gemini-helium-high",
+                "reason": "quota",
+                "credential_quota_propagated": true,
+                "next_retry_after": "2099-12-30T02:45:39Z"
+            },
+            {
+                "model": "gemini-helium-high",
+                "last_error": {
+                    "http_status": 0,
+                    "message": json!({"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"2h"}}]}}).to_string()
+                }
+            },
+            {
+                "model": "gemini-helium-high",
+                "updated_at": "2020-01-01T00:00:00Z",
+                "quota": { "exceeded": true, "reason": "quota", "next_recover_at": "2020-01-02T00:00:00Z" },
+                "last_error": {
+                    "http_status": 429,
+                    "message": json!({"error":{"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"2h"}}]}}).to_string()
+                }
+            }
+        ]
+    });
+    assert!(
+        parse_cds_bytes(&serde_json::to_vec(&reset_fence_only).expect("encode"), now_wall)
+            .expect("parse regressions")
+            .is_empty()
+    );
+    let nil_records = br#"{"version":1,"auth_id":"ag.json","provider":"antigravity","records":null}"#;
+    assert!(parse_cds_bytes(nil_records, now_wall).expect("nil records").is_empty());
+
+    // 2. Account-wide record without `model` or `metadata.model` is NOT seeded globally.
+    let account_only = json!({
+        "version": 1,
+        "auth_id": "antigravity-acct-only.json",
+        "provider": "antigravity",
+        "records": [{
+            "provider": "antigravity",
+            "auth_id": "antigravity-acct-only.json",
+            "reason": "quota",
+            "next_retry_after": "2026-12-30T02:45:39Z"
+        }]
+    });
+    assert!(
+        parse_cds_bytes(&serde_json::to_vec(&account_only).expect("encode"), now_wall)
+            .expect("parse")
+            .is_empty()
+    );
+
+    // 3. Auto-discovery finds `.cds` inside sibling `cooldowns/` dir when placed outside `auths/`.
+    let base = std::env::temp_dir().join(format!("agy-cds-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let auths_dir = base.join("auths");
+    let cooldowns_dir = base.join("cooldowns");
+    std::fs::create_dir_all(&auths_dir).expect("mkdir auths");
+    std::fs::create_dir_all(&cooldowns_dir).expect("mkdir cooldowns");
+    let auth_file = auths_dir.join("antigravity-dead-1.json");
+    std::fs::write(&auth_file, b"{}").expect("write auth");
+    let cds_file = cooldowns_dir.join("antigravity-dead-1.cds");
+    let cds_bytes = serde_json::to_vec(&json!({
+        "version": 1,
+        "auth_id": "antigravity-dead-1.json",
+        "provider": "antigravity",
+        "records": [{
+            "provider": "antigravity",
+            "auth_id": "antigravity-dead-1.json",
+            "model": "gemini-helium-high",
+            "reason": "quota",
+            "next_retry_after": "2099-12-30T02:45:39Z",
+            "updated_at": "2026-12-23T02:51:58Z"
+        }]
+    }))
+    .expect("encode cds");
+    std::fs::write(&cds_file, &cds_bytes).expect("write cds");
+
+    let discovered = discover_cds_dirs("", &[auth_file.to_string_lossy().into_owned()]);
+    assert!(
+        discovered.iter().any(|p| p == &cooldowns_dir),
+        "expected sibling cooldowns dir, got {discovered:?}"
+    );
+
+    // 4. Explicit `cooldown_state_dir` seeds shared bucket immediately on `plugin.register`,
+    //    so a sibling model (`gemini-4-hydrogen-medium`) skips `antigravity-dead-1.json` on call #1!
+    let rt = PluginRuntime::default();
+    let yaml = format!(
+        "sticky_session_scheduler: true\nshare_quota_bucket_cooldown: true\nseed_quota_from_cds: true\ncooldown_state_dir: \"{}\"\n",
+        cooldowns_dir.to_string_lossy().replace('\\', "\\\\")
+    );
+    let _ = dispatch_with_runtime(
+        &rt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(yaml.as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    rt.with_advisor(|a| {
+        a.set_isolation_profiles_for_test(vec![
+            make_profile(
+                "antigravity-dead-1.json",
+                "antigravity",
+                true,
+                false,
+                0,
+                "isolated",
+            ),
+            make_profile(
+                "antigravity-alive-2.json",
+                "antigravity",
+                true,
+                false,
+                0,
+                "isolated",
+            ),
+        ]);
+    });
+    let pick_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-4-hydrogen-medium",
+            "Options": { "Headers": { "X-Session-Id": ["post-restart-sess"] } },
+            "Candidates": [
+                { "ID": "antigravity-dead-1.json", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "antigravity-alive-2.json", "Provider": "antigravity", "Priority": 0 }
+            ]
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(pick_env["result"]["Handled"], true);
+    assert_eq!(pick_env["result"]["AuthID"], "antigravity-alive-2.json");
+
+    // Verify `.cds` file was strictly untouched (read-only).
+    assert_eq!(std::fs::read(&cds_file).expect("read cds"), cds_bytes);
+
+    let report = scan_cds_dirs(&discovered, std::time::SystemTime::now());
+    assert_eq!(report.files_scanned, 1);
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.last_error, None);
+
+    let status_env = decode_envelope(&dispatch_with_runtime(
+        &rt,
+        METHOD_MANAGEMENT_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Method": "GET",
+            "Path": "/v0/management/agy-bridge/status"
+        }))
+        .expect("encode"),
+    ));
+    let body = BASE64
+        .decode(status_env["result"]["Body"].as_str().expect("body"))
+        .expect("b64");
+    let status: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(status["quota_buckets"]["cds_seed_enabled"], true);
+    assert_eq!(status["quota_buckets"]["cds_seeded"], 1);
+    assert_eq!(status["quota_buckets"]["cds_files_scanned"], 1);
+    assert_eq!(status["quota_buckets"]["active_exhausted_auths"], 1);
+
+    let _ = std::fs::remove_dir_all(&base);
 }

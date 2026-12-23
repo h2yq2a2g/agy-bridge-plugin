@@ -87,6 +87,9 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
     if force_refresh && cfg.inject_thinking_metadata {
         let _ = rt.thinking_catalog().resolve_for_model_list(&cfg, true);
     }
+    if force_refresh {
+        rt.seed_quota_from_cds_if_needed(true);
+    }
     let thinking_catalog_status = rt.thinking_catalog().status_json();
     let restore_status = rt.with_restore(|r| r.status_json());
 
@@ -290,6 +293,11 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "recorded": quota_snapshot.recorded,
                 "avoided": quota_snapshot.avoided,
                 "cleared": quota_snapshot.cleared,
+                "cds_seed_enabled": cfg.share_quota_bucket_cooldown && cfg.seed_quota_from_cds,
+                "cds_seeded": quota_snapshot.cds_seeded,
+                "cds_files_scanned": quota_snapshot.cds_files_scanned,
+                "cds_dirs": quota_snapshot.cds_dirs,
+                "cds_last_error": quota_snapshot.cds_last_error,
             },
             "session_restore": restore_status,
             "summary": {

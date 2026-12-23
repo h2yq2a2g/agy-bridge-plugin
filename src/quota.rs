@@ -536,6 +536,489 @@ pub fn parse_rfc3339_system_time(raw: &str) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::new(epoch_secs as u64, nanos))
 }
 
+// ---------------------------------------------------------------------------
+// Read-only CLIProxyAPI `.cds` cooldown-state discovery & quota-bucket seeding
+// ---------------------------------------------------------------------------
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+const MAX_CDS_SCAN_DEPTH: usize = 3;
+const MAX_CDS_FILES: usize = 4_096;
+const MAX_CDS_ENTRIES_WALKED: usize = 16_384;
+const MAX_CDS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const CDS_SIBLING_DIR_NAMES: &[&str] = &[
+    "cooldowns",
+    "cooldown-state",
+    "cooldown_state",
+    "cds",
+];
+const CDS_CWD_CANDIDATE_DIRS: &[&str] = &[
+    "auths",
+    "cooldowns",
+    "cooldown-state",
+    "cooldown_state",
+    "cds",
+];
+
+#[derive(Debug, Clone)]
+pub struct CdsSeedEntry {
+    pub auth_id: String,
+    pub bucket: String,
+    pub reset_wall: SystemTime,
+    pub recorded_wall: SystemTime,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CdsSeedReport {
+    pub searched_dirs: Vec<String>,
+    pub files_scanned: usize,
+    pub entries: Vec<CdsSeedEntry>,
+    pub last_error: Option<String>,
+}
+
+fn null_as_default<'de, D, T>(de: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(de)?.unwrap_or_default())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CdsFileEnvelope {
+    #[serde(default, deserialize_with = "null_as_default")]
+    auth_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    provider: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    records: Vec<CdsRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CdsRecord {
+    #[serde(default, deserialize_with = "null_as_default")]
+    provider: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    auth_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    model: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    next_retry_after: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    reason: String,
+    #[serde(default)]
+    quota: Option<CdsQuotaState>,
+    #[serde(default)]
+    last_error: Option<CdsLastError>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    updated_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    last_observed_at: String,
+    #[serde(default)]
+    credential_quota_propagated: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CdsQuotaState {
+    #[serde(default)]
+    exceeded: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    reason: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    next_recover_at: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CdsLastError {
+    #[serde(default, deserialize_with = "null_as_default")]
+    message: String,
+    #[serde(default)]
+    http_status: i32,
+}
+
+/// Discovers candidate directories holding CLIProxyAPI `.cds` cooldown files strictly read-only.
+///
+/// Order:
+/// 1. Explicit `configured_dir` (when non-empty).
+/// 2. Parent directories derived from `auth_paths` (never auto-expanding to drive roots or
+///    unrelated shared ancestors like `/home`, `/srv`, or `C:\`).
+/// 3. If no `.cds` files live inside `auth_dirs`, check dedicated cooldown sibling folders
+///    (`cooldowns`, `cooldown-state`, `cooldown_state`, `cds`) next to each auth dir and cwd.
+pub fn discover_cds_dirs(configured_dir: &str, auth_paths: &[String]) -> Vec<PathBuf> {
+    let explicit = configured_dir.trim();
+    if !explicit.is_empty() {
+        return vec![PathBuf::from(explicit)];
+    }
+    if auth_paths.is_empty() {
+        return Vec::new();
+    }
+
+    let cwd = std::env::current_dir().ok();
+    let mut auth_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for raw in auth_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let candidate = if p.is_absolute() {
+            p.parent().map(Path::to_path_buf)
+        } else {
+            cwd.as_ref()
+                .map(|base| base.join(p))
+                .and_then(|joined| joined.parent().map(Path::to_path_buf))
+        };
+        let Some(dir) = candidate else {
+            continue;
+        };
+        let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if dir.is_dir() && seen.insert(key) {
+            auth_dirs.push(dir);
+        }
+    }
+
+    // Only keep auth subdirs that directly (or within depth 3) contain `.cds` files.
+    if auth_dirs.iter().any(|d| dir_has_cds_file(d, MAX_CDS_SCAN_DEPTH)) {
+        return auth_dirs;
+    }
+
+    // Fallback discovery when `.cds` files live outside `auth-dir`.
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    for dir in &auth_dirs {
+        if let Some(parent) = dir.parent()
+            && !is_shallow_system_root(parent)
+        {
+            for name in CDS_SIBLING_DIR_NAMES {
+                let sib = parent.join(name);
+                if sib.is_dir() {
+                    let key = sib.canonicalize().unwrap_or_else(|_| sib.clone());
+                    if seen.insert(key) && dir_has_cds_file(&sib, MAX_CDS_SCAN_DEPTH) {
+                        fallback_dirs.push(sib);
+                    }
+                }
+            }
+        }
+    }
+    if fallback_dirs.is_empty()
+        && let Some(ref base) = cwd
+        && !is_shallow_system_root(base)
+    {
+        for name in CDS_CWD_CANDIDATE_DIRS {
+            let cand = base.join(name);
+            if cand.is_dir() {
+                let key = cand.canonicalize().unwrap_or_else(|_| cand.clone());
+                if seen.insert(key) && dir_has_cds_file(&cand, MAX_CDS_SCAN_DEPTH) {
+                    fallback_dirs.push(cand);
+                }
+            }
+        }
+    }
+
+    if !fallback_dirs.is_empty() {
+        return fallback_dirs;
+    }
+    auth_dirs
+}
+
+fn is_shallow_system_root(path: &Path) -> bool {
+    let normal_count = path
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    normal_count <= 1
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata, ft: &fs::FileType) -> bool {
+    if ft.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    let _ = meta;
+    false
+}
+
+fn dir_has_cds_file(root: &Path, max_depth: usize) -> bool {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut inspected = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in read_dir.flatten() {
+            inspected += 1;
+            if inspected > MAX_CDS_ENTRIES_WALKED {
+                return false;
+            }
+            let Ok(ft) = item.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = item.path();
+            if ft.is_dir() {
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && is_reparse_or_symlink(&meta, &ft)
+                {
+                    continue;
+                }
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file() && is_cds_path(&path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_cds_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cds"))
+}
+
+/// Scans the given directories read-only for CPA `.cds` files and extracts active Antigravity
+/// model-scoped quota-bucket cooldowns (never creating, modifying, or deleting any file).
+pub fn scan_cds_dirs(dirs: &[PathBuf], now_wall: SystemTime) -> CdsSeedReport {
+    let mut report = CdsSeedReport {
+        searched_dirs: dirs.iter().map(|d| d.display().to_string()).collect(),
+        ..CdsSeedReport::default()
+    };
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut read_errors = 0usize;
+    let mut entries_walked = 0usize;
+
+    for root in dirs {
+        if !root.is_dir() {
+            read_errors += 1;
+            continue;
+        }
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if report.files_scanned >= MAX_CDS_FILES || entries_walked >= MAX_CDS_ENTRIES_WALKED {
+                break;
+            }
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                read_errors += 1;
+                continue;
+            };
+            for item in read_dir.flatten() {
+                entries_walked += 1;
+                if report.files_scanned >= MAX_CDS_FILES
+                    || entries_walked > MAX_CDS_ENTRIES_WALKED
+                {
+                    break;
+                }
+                let Ok(ft) = item.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = item.path();
+                if ft.is_dir() {
+                    if let Ok(meta) = fs::symlink_metadata(&path)
+                        && is_reparse_or_symlink(&meta, &ft)
+                    {
+                        continue;
+                    }
+                    if depth < MAX_CDS_SCAN_DEPTH {
+                        stack.push((path, depth + 1));
+                    }
+                    continue;
+                }
+                if !ft.is_file() || !is_cds_path(&path) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    read_errors += 1;
+                    continue;
+                };
+                if is_reparse_or_symlink(&meta, &ft) {
+                    continue;
+                }
+                let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if !seen_files.insert(canon) {
+                    continue;
+                }
+                if meta.len() == 0 {
+                    continue;
+                }
+                if meta.len() > MAX_CDS_FILE_BYTES {
+                    read_errors += 1;
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    read_errors += 1;
+                    continue;
+                };
+                report.files_scanned += 1;
+                match parse_cds_bytes(&bytes, now_wall) {
+                    Ok(mut entries) => report.entries.append(&mut entries),
+                    Err(_) => read_errors += 1,
+                }
+            }
+        }
+    }
+
+    if read_errors > 0 {
+        report.last_error = Some(format!("{read_errors} .cds file/dir read or parse error(s)"));
+    }
+    report
+}
+
+pub fn parse_cds_bytes(bytes: &[u8], now_wall: SystemTime) -> Result<Vec<CdsSeedEntry>, String> {
+    let trimmed = std::str::from_utf8(bytes)
+        .map_err(|e| format!("cds utf-8 error: {e}"))?
+        .trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let env: CdsFileEnvelope =
+        serde_json::from_str(trimmed).map_err(|e| format!("cds json error: {e}"))?;
+    let mut best_by_key: std::collections::HashMap<(String, String), CdsSeedEntry> =
+        std::collections::HashMap::new();
+
+    for rec in env.records {
+        let provider = if !rec.provider.trim().is_empty() {
+            rec.provider.trim()
+        } else {
+            env.provider.trim()
+        };
+        if !provider.eq_ignore_ascii_case("antigravity") {
+            continue;
+        }
+        // Skip wrapped account-level credential_quota entries; only seed directly reported model records.
+        if rec.credential_quota_propagated {
+            continue;
+        }
+        let auth_id = if !rec.auth_id.trim().is_empty() {
+            rec.auth_id.trim()
+        } else {
+            env.auth_id.trim()
+        };
+        if auth_id.is_empty() {
+            continue;
+        }
+
+        // Only inspect `last_error` when CPA recorded an explicit HTTP 429 (never default <=0 to 429).
+        let exhaustion = rec.last_error.as_ref().and_then(|err| {
+            if err.http_status != 429 {
+                return None;
+            }
+            parse_quota_exhaustion(429, &err.message, now_wall)
+        });
+        let quota_reason_is_quota = rec.quota.as_ref().is_some_and(|q| {
+            q.exceeded
+                && (q.reason.trim().is_empty() || q.reason.trim().eq_ignore_ascii_case("quota"))
+        });
+        let rec_reason_is_quota = rec.reason.trim().eq_ignore_ascii_case("quota");
+        if exhaustion.is_none() && !quota_reason_is_quota && !rec_reason_is_quota {
+            continue;
+        }
+
+        // Only seed model-scoped buckets so an account-wide record with no model name
+        // can never falsely mark unrelated model families (e.g. Claude vs Gemini).
+        let rec_model = rec.model.trim();
+        let meta_model = exhaustion
+            .as_ref()
+            .and_then(|e| e.metadata_model.as_deref())
+            .map(str::trim)
+            .unwrap_or("");
+        if rec_model.is_empty() && meta_model.is_empty() {
+            continue;
+        }
+
+        let updated_ts = parse_rfc3339_system_time(&rec.updated_at).filter(|&ts| ts <= now_wall);
+        let observed_ts =
+            parse_rfc3339_system_time(&rec.last_observed_at).filter(|&ts| ts <= now_wall);
+        let recorded_wall = match (updated_ts, observed_ts) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => now_wall,
+        };
+
+        // Strictly trust explicit future quota recovery timestamps; never use `quota_reset_at`
+        // (which is CPA's reset-fence timestamp) and never anchor relative delays at `now_wall`
+        // (which would resurrect expired cooldowns).
+        let candidate_reset = rec
+            .quota
+            .as_ref()
+            .filter(|q| {
+                q.exceeded
+                    && (q.reason.trim().is_empty() || q.reason.trim().eq_ignore_ascii_case("quota"))
+            })
+            .and_then(|q| parse_rfc3339_system_time(&q.next_recover_at))
+            .filter(|&ts| ts > now_wall)
+            .or_else(|| {
+                rec_reason_is_quota
+                    .then(|| parse_rfc3339_system_time(&rec.next_retry_after))
+                    .flatten()
+                    .filter(|&ts| ts > now_wall)
+            })
+            .or_else(|| {
+                exhaustion.as_ref().and_then(|e| {
+                    let anchored = recorded_wall.checked_add(e.duration)?;
+                    (anchored > now_wall).then_some(anchored)
+                })
+            });
+        let Some(raw_reset) = candidate_reset else {
+            continue;
+        };
+        let Ok(remaining) = raw_reset.duration_since(now_wall) else {
+            continue;
+        };
+        if remaining < MIN_QUOTA_COOLDOWN {
+            continue;
+        }
+        let clamped_reset = now_wall
+            .checked_add(remaining.min(MAX_QUOTA_COOLDOWN))
+            .unwrap_or(raw_reset);
+
+        for model in [rec_model, meta_model] {
+            if let Some(bucket) = antigravity_quota_bucket(model) {
+                let key = (auth_id.to_string(), bucket.clone());
+                let replace = best_by_key
+                    .get(&key)
+                    .is_none_or(|prev| {
+                        clamped_reset > prev.reset_wall
+                            || (clamped_reset == prev.reset_wall
+                                && recorded_wall > prev.recorded_wall)
+                    });
+                if replace {
+                    best_by_key.insert(
+                        key,
+                        CdsSeedEntry {
+                            auth_id: auth_id.to_string(),
+                            bucket,
+                            reset_wall: clamped_reset,
+                            recorded_wall,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(best_by_key.into_values().collect())
+}
+
 fn is_leap_year(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
 }
