@@ -106,6 +106,12 @@ plugins:
       # Optional directory containing CPA .cds files if stored outside auth-dir (empty = auto-discover).
       cooldown_state_dir: ""
 
+      # Optional JSON file path where agy-bridge-plugin persists shared quota-bucket cooldowns
+      # (plus clear tombstones) independently of CPA's .cds files, so cooldowns survive restarts
+      # even if CPA deletes .cds files. Empty = auto ./plugins/agy-bridge-quota-state.json under CPA;
+      # set "disabled" for RAM only.
+      quota_state_path: ""
+
       # Optional JSON file path to persist Schema v16 native session-affinity restore hints across restarts
       # (only active when sticky_session_scheduler is false; leave empty for in-memory only).
       session_restore_state_path: ""

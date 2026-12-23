@@ -88,7 +88,9 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
         let _ = rt.thinking_catalog().resolve_for_model_list(&cfg, true);
     }
     if force_refresh {
+        rt.load_quota_state_if_needed(true);
         rt.seed_quota_from_cds_if_needed(true);
+        rt.persist_quota_state_if_dirty(true);
     }
     let thinking_catalog_status = rt.thinking_catalog().status_json();
     let restore_status = rt.with_restore(|r| r.status_json());
@@ -298,6 +300,11 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "cds_files_scanned": quota_snapshot.cds_files_scanned,
                 "cds_dirs": quota_snapshot.cds_dirs,
                 "cds_last_error": quota_snapshot.cds_last_error,
+                "state_persist_enabled": quota_snapshot.state_persist_enabled,
+                "state_path": quota_snapshot.state_path,
+                "state_loaded": quota_snapshot.state_loaded,
+                "state_saves": quota_snapshot.state_saves,
+                "state_last_error": quota_snapshot.state_last_error,
             },
             "session_restore": restore_status,
             "summary": {

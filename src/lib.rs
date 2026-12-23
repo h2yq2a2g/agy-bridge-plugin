@@ -94,6 +94,7 @@ pub struct PluginRuntime {
     negotiated_schema: AtomicU32,
     isolation_refresh: (Mutex<RefreshCoordinator>, Condvar),
     advisor: Mutex<AdvisorState>,
+    quota_persist_mu: Mutex<()>,
     restore: Mutex<SessionRestoreStore>,
     thinking_catalog: ThinkingCatalogCache,
 }
@@ -105,6 +106,7 @@ impl Default for PluginRuntime {
             negotiated_schema: AtomicU32::new(0),
             isolation_refresh: (Mutex::new(RefreshCoordinator::default()), Condvar::new()),
             advisor: Mutex::new(AdvisorState::default()),
+            quota_persist_mu: Mutex::new(()),
             restore: Mutex::new(SessionRestoreStore::default()),
             thinking_catalog: ThinkingCatalogCache::default(),
         }
@@ -166,6 +168,7 @@ impl PluginRuntime {
             "share_quota_bucket_cooldown": parsed.share_quota_bucket_cooldown,
             "seed_quota_from_cds": parsed.seed_quota_from_cds,
             "cooldown_state_dir_configured": !parsed.cooldown_state_dir.is_empty(),
+            "quota_state_path_configured": !parsed.quota_state_path.is_empty(),
             "session_restore_enabled": !parsed.sticky_session_scheduler && effective_schema >= 16,
         });
         let registration = build_registration(host_schema_version, &parsed);
@@ -174,11 +177,15 @@ impl PluginRuntime {
         // the new mode and never repopulate cleared sticky/correlation/restore maps across the toggle.
         self.set_config(parsed);
         let active_cfg = self.config_snapshot();
-        self.with_advisor(|advisor| {
+        let resolved_quota_path =
+            crate::quota::resolve_quota_state_path(&active_cfg.quota_state_path, has_host_api());
+        let quota_load_plan = self.with_advisor(|advisor| {
             advisor.sync_sticky_config(&active_cfg);
             advisor.sync_quota_config(&active_cfg);
+            let plan = advisor.configure_quota_state_path(&active_cfg, resolved_quota_path, true);
             advisor.mark_cds_seed_needed();
             advisor.invalidate_isolation_cache();
+            plan
         });
         self.with_restore(|restore| restore.configure(&active_cfg, effective_schema));
         {
@@ -192,6 +199,9 @@ impl PluginRuntime {
         self.negotiated_schema
             .store(effective_schema, Ordering::Release);
         self.thinking_catalog().invalidate();
+        if let Some((path_gen, target_path)) = quota_load_plan {
+            self.execute_quota_state_load(path_gen, target_path);
+        }
         self.seed_quota_from_cds_if_needed(false);
 
         host_log(
@@ -345,7 +355,101 @@ impl PluginRuntime {
 
     pub(crate) fn handle_usage(&self, record: &UsageRecord) {
         let cfg = self.config_snapshot();
-        self.with_advisor(|advisor| advisor.record_usage(record, &cfg));
+        let quota_changed = self.with_advisor(|advisor| advisor.record_usage(record, &cfg));
+        if quota_changed {
+            self.persist_quota_state_if_dirty(false);
+        }
+    }
+
+    pub(crate) fn load_quota_state_if_needed(&self, force_reload_if_blocked: bool) {
+        let cfg = self.config_snapshot();
+        let resolved_path =
+            crate::quota::resolve_quota_state_path(&cfg.quota_state_path, has_host_api());
+        let Some((path_gen, target_path)) = self.with_advisor(|advisor| {
+            advisor.configure_quota_state_path(&cfg, resolved_path, force_reload_if_blocked)
+        }) else {
+            return;
+        };
+        self.execute_quota_state_load(path_gen, target_path);
+    }
+
+    fn execute_quota_state_load(&self, path_gen: u64, target_path: std::path::PathBuf) {
+        let _io_guard = self
+            .quota_persist_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let load_wall = std::time::SystemTime::now();
+        let result = crate::quota::load_quota_state_file(&target_path, load_wall);
+        let loaded_summary = result
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref().map(|p| (p.entries.len(), p.tombstones.len())));
+        let err_msg = result.as_ref().err().cloned();
+        let apply_now = Instant::now();
+        let apply_wall = std::time::SystemTime::now();
+        let (should_persist, should_warn) = self.with_advisor(|advisor| {
+            advisor.apply_quota_state_load(
+                path_gen,
+                target_path.clone(),
+                result,
+                apply_now,
+                apply_wall,
+            )
+        });
+        if let Some((entries, tombstones)) = loaded_summary {
+            if entries > 0 || tombstones > 0 {
+                host_log(
+                    "info",
+                    &format!(
+                        "{PLUGIN_NAME}: loaded {entries} active quota-bucket record(s) and {tombstones} clear tombstone(s) from {}",
+                        target_path.display()
+                    ),
+                    None,
+                );
+            }
+        } else if should_warn
+            && let Some(msg) = err_msg
+        {
+            host_log(
+                "warn",
+                &format!("{PLUGIN_NAME}: failed to load quota state file: {msg}"),
+                None,
+            );
+        }
+        if should_persist {
+            self.persist_quota_state_locked(true);
+        }
+    }
+
+    pub(crate) fn persist_quota_state_if_dirty(&self, bypass_backoff: bool) {
+        let _io_guard = self
+            .quota_persist_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.persist_quota_state_locked(bypass_backoff);
+    }
+
+    fn persist_quota_state_locked(&self, bypass_backoff: bool) {
+        let now = Instant::now();
+        let now_wall = std::time::SystemTime::now();
+        let Some(snap) = self.with_advisor(|advisor| {
+            advisor.take_quota_persist_snapshot(now, now_wall, bypass_backoff)
+        }) else {
+            return;
+        };
+        let result = crate::quota::save_quota_state_file(&snap.path, &snap.payload, now_wall);
+        let err_msg = result.as_ref().err().cloned();
+        let finish_now = Instant::now();
+        let should_warn = self.with_advisor(|advisor| {
+            advisor.finish_quota_persist(snap.path_gen, snap.seq, finish_now, result)
+        });
+        if should_warn && let Some(msg) = err_msg {
+            host_log(
+                "warn",
+                &format!("{PLUGIN_NAME}: failed to save quota state file: {msg}"),
+                None,
+            );
+        }
     }
 
     fn refresh_isolation_cache_for_auth_id(&self, auth_id: Option<&str>) {
@@ -459,10 +563,13 @@ impl PluginRuntime {
         let scanned_files = report.files_scanned;
         let searched_dirs = report.searched_dirs.clone();
         let live_cfg = self.config_snapshot();
-        let applied = self.with_advisor(|advisor| {
+        let (applied, changed) = self.with_advisor(|advisor| {
             advisor.apply_cds_seed_report(expected_gen, &live_cfg, report, apply_now, apply_wall)
         });
         seed_guard.done = true;
+        if applied && changed {
+            self.persist_quota_state_if_dirty(false);
+        }
         if applied && (scanned_files > 0 || seeded_count > 0) {
             host_log(
                 "info",

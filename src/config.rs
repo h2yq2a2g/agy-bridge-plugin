@@ -81,6 +81,14 @@ pub struct PluginConfig {
     /// outside the auth directory. Leave empty for automatic read-only discovery from auth paths.
     pub cooldown_state_dir: String,
 
+    /// Optional JSON file path where this plugin persists its own shared quota-bucket cooldowns
+    /// (and clear tombstones) independently of CLIProxyAPI's `.cds` files so cooldowns survive
+    /// restarts even when CPA cleans up `.cds` files.
+    /// - `""` (default): auto-use `./plugins/agy-bridge-quota-state.json` when `./plugins` exists.
+    /// - `"disabled"` / `"none"` / `"off"`: disable plugin-side quota file persistence (RAM only).
+    /// - any other path: persist atomically to that file.
+    pub quota_state_path: String,
+
     /// Optional local JSON file path for persisting Schema v16 `session_binding_restorer`
     /// opaque session hints across CLIProxyAPI restarts (used when `sticky_session_scheduler`
     /// is `false`). Leave empty to keep restore hints in memory only.
@@ -106,6 +114,7 @@ impl Default for PluginConfig {
             share_quota_bucket_cooldown: true,
             seed_quota_from_cds: true,
             cooldown_state_dir: String::new(),
+            quota_state_path: String::new(),
             session_restore_state_path: String::new(),
         }
     }
@@ -129,6 +138,7 @@ impl PluginConfig {
         }
         parsed.thinking_catalog_url = parsed.thinking_catalog_url.trim().to_string();
         parsed.cooldown_state_dir = parsed.cooldown_state_dir.trim().to_string();
+        parsed.quota_state_path = parsed.quota_state_path.trim().to_string();
         parsed.session_restore_state_path = parsed.session_restore_state_path.trim().to_string();
         if parsed.thinking_catalog_refresh_sec == 0 {
             parsed.thinking_catalog_refresh_sec = 10_800;
@@ -278,6 +288,13 @@ pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRe
                     default: Some(json!("")),
                     enum_values: Vec::new(),
                     description: "Optional directory containing CPA .cds cooldown files if stored outside the auth directory (empty = auto-discover from auth paths and nearby cooldown folders).".to_string(),
+                },
+                ConfigField {
+                    name: "quota_state_path".to_string(),
+                    field_type: "string".to_string(),
+                    default: Some(json!("")),
+                    enum_values: Vec::new(),
+                    description: "Optional JSON file path where this plugin persists shared quota-bucket cooldowns independently of CPA .cds files (empty = auto ./plugins/agy-bridge-quota-state.json when running under CPA; 'disabled' = RAM only).".to_string(),
                 },
                 ConfigField {
                     name: "session_restore_state_path".to_string(),

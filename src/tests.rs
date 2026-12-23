@@ -3959,3 +3959,379 @@ fn readonly_cds_auto_discovery_and_shared_bucket_seeding_survive_restart() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn plugin_quota_state_file_survives_cds_wipe_tombstones_and_corruption() {
+    use crate::quota::{parse_quota_state_bytes, resolve_quota_state_path};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    // Path resolution rules
+    assert_eq!(resolve_quota_state_path("disabled", true), None);
+    assert_eq!(resolve_quota_state_path("NONE", true), None);
+    assert_eq!(resolve_quota_state_path(" off ", true), None);
+    assert_eq!(resolve_quota_state_path("", false), None);
+    assert_eq!(
+        resolve_quota_state_path(" /tmp/custom-quota.json ", false),
+        Some(std::path::PathBuf::from("/tmp/custom-quota.json"))
+    );
+
+    let base = std::env::temp_dir().join(format!(
+        "agy-quota-state-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let cds_dir = base.join("cds");
+    let state_file = base.join("state").join("agy-bridge-quota-state.json");
+    std::fs::create_dir_all(&cds_dir).expect("mkdir cds");
+
+    // Create a `.cds` file for account 1 (`dead-cds.json`) dated slightly in the past.
+    let past_recorded = SystemTime::now() - Duration::from_secs(600);
+    let future_reset = SystemTime::now() + Duration::from_secs(3600 * 48);
+    let past_recorded_rfc = crate::restore::format_system_time_rfc3339(past_recorded);
+    let future_reset_rfc = crate::restore::format_system_time_rfc3339(future_reset);
+    let cds_path = cds_dir.join("antigravity-dead-cds.cds");
+    let cds_bytes = serde_json::to_vec(&json!({
+        "version": 1,
+        "auth_id": "antigravity-dead-cds.json",
+        "provider": "antigravity",
+        "records": [{
+            "provider": "antigravity",
+            "auth_id": "antigravity-dead-cds.json",
+            "model": "gemini-helium-high",
+            "reason": "quota",
+            "next_retry_after": future_reset_rfc,
+            "updated_at": past_recorded_rfc
+        }]
+    }))
+    .expect("encode cds");
+    std::fs::write(&cds_path, &cds_bytes).expect("write cds");
+
+    let make_yaml = |state_path: &std::path::Path, cds: &std::path::Path| {
+        format!(
+            "sticky_session_scheduler: true\nshare_quota_bucket_cooldown: true\nseed_quota_from_cds: true\ncooldown_state_dir: \"{}\"\nquota_state_path: \"{}\"\n",
+            cds.to_string_lossy().replace('\\', "\\\\"),
+            state_path.to_string_lossy().replace('\\', "\\\\"),
+        )
+    };
+    let read_status = |rt: &PluginRuntime| -> Value {
+        let env = decode_envelope(&dispatch_with_runtime(
+            rt,
+            METHOD_MANAGEMENT_HANDLE,
+            &serde_json::to_vec(&json!({
+                "Method": "GET",
+                "Path": "/v0/management/agy-bridge/status"
+            }))
+            .expect("encode"),
+        ));
+        let body = BASE64
+            .decode(env["result"]["Body"].as_str().expect("body"))
+            .expect("b64");
+        serde_json::from_slice(&body).expect("json")
+    };
+    let set_profiles = |rt: &PluginRuntime| {
+        rt.with_advisor(|a| {
+            a.set_isolation_profiles_for_test(vec![
+                make_profile("antigravity-dead-cds.json", "antigravity", true, false, 0, "isolated"),
+                make_profile("antigravity-dead-live.json", "antigravity", true, false, 0, "isolated"),
+                make_profile("antigravity-alive.json", "antigravity", true, false, 0, "isolated"),
+            ]);
+        });
+    };
+
+    // --- Runtime #1: seeds from `.cds`, records live 429, saves both to plugin file ---
+    let rt1 = PluginRuntime::default();
+    let _ = dispatch_with_runtime(
+        &rt1,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(make_yaml(&state_file, &cds_dir).as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    set_profiles(&rt1);
+
+    let err_body = json!({
+        "error": {
+            "code": 429,
+            "message": "Individual quota reached.",
+            "details": [{
+                "reason": "QUOTA_EXHAUSTED",
+                "metadata": {
+                    "model": "gemini-helium-xhigh",
+                    "quotaResetTimeStamp": future_reset_rfc
+                }
+            }]
+        }
+    })
+    .to_string();
+    let _ = dispatch_with_runtime(
+        &rt1,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-helium-xhigh",
+            "AuthID": "antigravity-dead-live.json",
+            "Failed": true,
+            "Failure": { "StatusCode": 429, "Body": err_body }
+        }))
+        .expect("encode"),
+    );
+    let st1 = read_status(&rt1);
+    assert_eq!(st1["quota_buckets"]["state_persist_enabled"], true);
+    assert!(st1["quota_buckets"]["state_saves"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(st1["quota_buckets"]["state_last_error"], Value::Null);
+    assert_eq!(st1["quota_buckets"]["active_exhausted_auths"], 2);
+    assert!(state_file.is_file());
+
+    // Simulate CPA deleting all `.cds` files on restart!
+    std::fs::remove_file(&cds_path).expect("delete cds");
+
+    // --- Runtime #2: restarts with ZERO `.cds` files, still skips BOTH dead accounts ---
+    let rt2 = PluginRuntime::default();
+    let _ = dispatch_with_runtime(
+        &rt2,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(make_yaml(&state_file, &cds_dir).as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    set_profiles(&rt2);
+    let st2 = read_status(&rt2);
+    assert_eq!(st2["quota_buckets"]["state_loaded"], 2);
+    assert_eq!(st2["quota_buckets"]["active_exhausted_auths"], 2);
+    assert_eq!(st2["quota_buckets"]["cds_files_scanned"], 0);
+
+    let pick2 = decode_envelope(&dispatch_with_runtime(
+        &rt2,
+        METHOD_SCHEDULER_PICK,
+        &serde_json::to_vec(&json!({
+            "Model": "gemini-4-hydrogen-medium",
+            "Options": { "Headers": { "X-Session-Id": ["sess-after-cds-wipe"] } },
+            "Candidates": [
+                { "ID": "antigravity-dead-cds.json", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "antigravity-dead-live.json", "Provider": "antigravity", "Priority": 0 },
+                { "ID": "antigravity-alive.json", "Provider": "antigravity", "Priority": 0 }
+            ]
+        }))
+        .expect("encode"),
+    ));
+    assert_eq!(pick2["result"]["AuthID"], "antigravity-alive.json");
+
+    // Fresh 200 clears `dead-cds.json` and records a tombstone on disk.
+    let fresh_started = crate::restore::format_system_time_rfc3339(SystemTime::now());
+    let _ = dispatch_with_runtime(
+        &rt2,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-helium-high",
+            "AuthID": "antigravity-dead-cds.json",
+            "RequestedAt": fresh_started,
+            "Failed": false
+        }))
+        .expect("encode"),
+    );
+    let st2_after = read_status(&rt2);
+    assert_eq!(st2_after["quota_buckets"]["active_exhausted_auths"], 1);
+    let disk_after_clear = parse_quota_state_bytes(
+        &std::fs::read(&state_file).expect("read state"),
+        SystemTime::now(),
+    )
+    .expect("parse state");
+    assert_eq!(disk_after_clear.entries.len(), 1);
+    assert_eq!(disk_after_clear.tombstones.len(), 1);
+    assert_eq!(disk_after_clear.tombstones[0].auth_id, "antigravity-dead-cds.json");
+
+    // Recreate the STALE `.cds` file dated before the clear -> Runtime #3 must NOT resurrect it!
+    std::fs::write(&cds_path, &cds_bytes).expect("recreate stale cds");
+    let rt3 = PluginRuntime::default();
+    let _ = dispatch_with_runtime(
+        &rt3,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(make_yaml(&state_file, &cds_dir).as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    set_profiles(&rt3);
+    let st3 = read_status(&rt3);
+    assert_eq!(st3["quota_buckets"]["active_exhausted_auths"], 1);
+    assert_eq!(st3["quota_buckets"]["cds_seeded"], 0);
+
+    // A NEW live 429 on `dead-cds.json` overrides the tombstone immediately and persists.
+    let _ = dispatch_with_runtime(
+        &rt3,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-helium-high",
+            "AuthID": "antigravity-dead-cds.json",
+            "Failed": true,
+            "Failure": { "StatusCode": 429, "Body": err_body }
+        }))
+        .expect("encode"),
+    );
+    assert_eq!(read_status(&rt3)["quota_buckets"]["active_exhausted_auths"], 2);
+
+    // Disabling `share_quota_bucket_cooldown` clears RAM without deleting the disk file.
+    let _ = dispatch_with_runtime(
+        &rt3,
+        crate::abi::METHOD_PLUGIN_RECONFIGURE,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(b"share_quota_bucket_cooldown: false\n"),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    assert_eq!(read_status(&rt3)["quota_buckets"]["active_exhausted_auths"], 0);
+    assert!(state_file.is_file());
+
+    // Corrupt state file sets `state_last_error` and is NOT overwritten during load.
+    let corrupt_path = base.join("corrupt.json");
+    std::fs::write(&corrupt_path, b"{not-valid-json").expect("write corrupt");
+    let rt_corrupt = PluginRuntime::default();
+    let _ = dispatch_with_runtime(
+        &rt_corrupt,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(make_yaml(&corrupt_path, &cds_dir).as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    let st_corrupt = read_status(&rt_corrupt);
+    assert!(st_corrupt["quota_buckets"]["state_last_error"].is_string());
+    assert_eq!(
+        std::fs::read(&corrupt_path).expect("read corrupt"),
+        b"{not-valid-json"
+    );
+
+    // Empty truncated file is treated as an error rather than silently wiped.
+    let empty_path = base.join("empty.json");
+    std::fs::write(&empty_path, b"   ").expect("write empty");
+    assert!(crate::quota::load_quota_state_file(&empty_path, SystemTime::now()).is_err());
+
+    // Fixing/removing the corrupt file and calling `?refresh=1` unblocks loading & saving.
+    std::fs::remove_file(&corrupt_path).expect("remove corrupt");
+    let env_refresh = decode_envelope(&dispatch_with_runtime(
+        &rt_corrupt,
+        METHOD_MANAGEMENT_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Method": "GET",
+            "Path": "/v0/management/agy-bridge/status",
+            "Query": { "refresh": ["1"] }
+        }))
+        .expect("encode"),
+    ));
+    let body_refresh = BASE64
+        .decode(env_refresh["result"]["Body"].as_str().expect("body"))
+        .expect("b64");
+    let st_recovered: Value = serde_json::from_slice(&body_refresh).expect("json");
+    assert_eq!(st_recovered["quota_buckets"]["state_last_error"], Value::Null);
+
+    // Backward wall-clock step keeps future-skewed tombstones alive and clamped on save.
+    let skew_now = SystemTime::now();
+    let skew_future = skew_now + Duration::from_secs(30);
+    assert!(crate::quota::tombstone_is_fresh(skew_future, skew_now));
+    let skew_path = base.join("skew.json");
+    crate::quota::save_quota_state_file(
+        &skew_path,
+        &crate::quota::QuotaStatePayload {
+            entries: Vec::new(),
+            tombstones: vec![crate::quota::PersistedQuotaTombstone {
+                auth_id: "ag-skew.json".to_string(),
+                bucket: "ag-gemini-hydrogen-helium".to_string(),
+                cleared_wall: skew_future,
+            }],
+        },
+        skew_now,
+    )
+    .expect("save skew");
+    let skew_loaded = crate::quota::load_quota_state_file(&skew_path, skew_now)
+        .expect("load skew")
+        .expect("some");
+    assert_eq!(skew_loaded.tombstones.len(), 1);
+
+    // CDS seeding waits until plugin quota state file has finished loading.
+    let mut adv_gate = crate::advisor::AdvisorState::default();
+    let gate_cfg = crate::config::PluginConfig {
+        share_quota_bucket_cooldown: true,
+        seed_quota_from_cds: true,
+        ..crate::config::PluginConfig::default()
+    };
+    let _ = adv_gate.configure_quota_state_path(
+        &gate_cfg,
+        Some(base.join("unloaded.json")),
+        false,
+    );
+    assert_eq!(
+        adv_gate.begin_cds_seed(&gate_cfg, true, std::time::Instant::now()),
+        None
+    );
+
+    // Path switch (`A -> B`) flushes RAM tombstones so stale entries in `B` stay suppressed.
+    let path_b = base.join("state-b.json");
+    let stale_payload = crate::quota::QuotaStatePayload {
+        entries: vec![crate::quota::PersistedQuotaRecord {
+            auth_id: "antigravity-dead-cds.json".to_string(),
+            bucket: "ag-gemini-hydrogen-helium".to_string(),
+            reset_wall: future_reset,
+            recorded_wall: past_recorded,
+        }],
+        tombstones: Vec::new(),
+    };
+    crate::quota::save_quota_state_file(&path_b, &stale_payload, SystemTime::now())
+        .expect("save stale B");
+    let rt_switch = PluginRuntime::default();
+    let _ = dispatch_with_runtime(
+        &rt_switch,
+        METHOD_PLUGIN_REGISTER,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(make_yaml(&state_file, &cds_dir).as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    // Clear `dead-cds.json` on `rt_switch` so RAM holds a fresh tombstone.
+    let _ = dispatch_with_runtime(
+        &rt_switch,
+        METHOD_USAGE_HANDLE,
+        &serde_json::to_vec(&json!({
+            "Provider": "antigravity",
+            "Model": "gemini-helium-high",
+            "AuthID": "antigravity-dead-cds.json",
+            "RequestedAt": crate::restore::format_system_time_rfc3339(SystemTime::now()),
+            "Failed": false
+        }))
+        .expect("encode"),
+    );
+    let _ = dispatch_with_runtime(
+        &rt_switch,
+        crate::abi::METHOD_PLUGIN_RECONFIGURE,
+        &serde_json::to_vec(&json!({
+            "config_yaml": BASE64.encode(make_yaml(&path_b, &cds_dir).as_bytes()),
+            "schema_version": 16
+        }))
+        .expect("encode"),
+    );
+    let b_after = crate::quota::load_quota_state_file(&path_b, SystemTime::now())
+        .expect("load B")
+        .expect("some B");
+    assert!(
+        b_after
+            .entries
+            .iter()
+            .all(|e| e.auth_id != "antigravity-dead-cds.json"),
+        "stale entry in B must remain purged by RAM tombstone"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

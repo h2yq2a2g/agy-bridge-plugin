@@ -5,6 +5,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -18,8 +19,9 @@ use crate::abi::{
 };
 use crate::config::PluginConfig;
 use crate::quota::{
-    CdsSeedEntry, CdsSeedReport, antigravity_quota_bucket, parse_quota_exhaustion,
-    parse_rfc3339_system_time,
+    CdsSeedEntry, CdsSeedReport, MAX_QUOTA_TOMBSTONES, PersistedQuotaRecord,
+    PersistedQuotaTombstone, QuotaStatePayload, antigravity_quota_bucket, parse_quota_exhaustion,
+    parse_rfc3339_system_time, tombstone_is_fresh,
 };
 
 const ACTIVE_REQUEST_TTL: Duration = Duration::from_secs(30 * 60);
@@ -90,8 +92,17 @@ struct StickySessionEntry {
 #[derive(Debug, Clone)]
 struct QuotaBucketEntry {
     reset_at: Instant,
+    reset_wall: SystemTime,
     recorded_at: Instant,
     recorded_wall: SystemTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingQuotaPersistSnapshot {
+    pub path: PathBuf,
+    pub path_gen: u64,
+    pub seq: u64,
+    pub payload: QuotaStatePayload,
 }
 
 #[derive(Debug)]
@@ -105,6 +116,11 @@ pub struct QuotaBucketSnapshot {
     pub cds_files_scanned: usize,
     pub cds_dirs: Vec<String>,
     pub cds_last_error: Option<String>,
+    pub state_persist_enabled: bool,
+    pub state_path: Option<String>,
+    pub state_loaded: u64,
+    pub state_saves: u64,
+    pub state_last_error: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -244,6 +260,7 @@ pub struct AdvisorState {
     sticky_sessions: HashMap<String, StickySessionEntry>,
     sticky_ttl: Duration,
     quota_cooldowns: HashMap<String, HashMap<String, QuotaBucketEntry>>,
+    quota_tombstones: HashMap<(String, String), SystemTime>,
     pub auth_stats: HashMap<String, AuthRuntimeStats>,
     isolation_cache: IsolationCache,
     last_pruned_at: Option<Instant>,
@@ -275,6 +292,17 @@ pub struct AdvisorState {
     cds_seed_done: bool,
     cds_seed_in_flight: bool,
     cds_seed_last_failed_at: Option<Instant>,
+    quota_state_path: Option<PathBuf>,
+    quota_state_path_gen: u64,
+    quota_state_dirty: bool,
+    quota_state_seq: u64,
+    quota_state_loaded_path: Option<PathBuf>,
+    quota_state_load_blocked_write: bool,
+    quota_state_last_save_failed_at: Option<Instant>,
+    quota_state_last_warn_at: Option<Instant>,
+    pub total_quota_state_loaded: u64,
+    pub total_quota_state_saves: u64,
+    pub last_quota_state_error: Option<String>,
 }
 
 impl Default for AdvisorState {
@@ -287,6 +315,7 @@ impl Default for AdvisorState {
             sticky_sessions: HashMap::new(),
             sticky_ttl: DEFAULT_STICKY_SESSION_TTL,
             quota_cooldowns: HashMap::new(),
+            quota_tombstones: HashMap::new(),
             auth_stats: HashMap::new(),
             isolation_cache: IsolationCache::default(),
             last_pruned_at: None,
@@ -318,6 +347,17 @@ impl Default for AdvisorState {
             cds_seed_done: false,
             cds_seed_in_flight: false,
             cds_seed_last_failed_at: None,
+            quota_state_path: None,
+            quota_state_path_gen: 0,
+            quota_state_dirty: false,
+            quota_state_seq: 0,
+            quota_state_loaded_path: None,
+            quota_state_load_blocked_write: false,
+            quota_state_last_save_failed_at: None,
+            quota_state_last_warn_at: None,
+            total_quota_state_loaded: 0,
+            total_quota_state_saves: 0,
+            last_quota_state_error: None,
         }
     }
 }
@@ -325,8 +365,10 @@ impl Default for AdvisorState {
 impl AdvisorState {
     pub fn reset(&mut self) {
         let next_gen = self.isolation_cache.generation.wrapping_add(1);
+        let next_quota_path_gen = self.quota_state_path_gen.wrapping_add(1);
         *self = Self::default();
         self.isolation_cache.generation = next_gen;
+        self.quota_state_path_gen = next_quota_path_gen;
     }
 
     pub fn sync_sticky_config(&mut self, cfg: &PluginConfig) {
@@ -343,6 +385,15 @@ impl AdvisorState {
     pub fn sync_quota_config(&mut self, cfg: &PluginConfig) {
         if !cfg.share_quota_bucket_cooldown {
             self.quota_cooldowns.clear();
+            self.quota_tombstones.clear();
+            self.quota_state_path = None;
+            self.quota_state_path_gen = self.quota_state_path_gen.wrapping_add(1);
+            self.quota_state_dirty = false;
+            self.quota_state_loaded_path = None;
+            self.quota_state_load_blocked_write = false;
+            self.quota_state_last_save_failed_at = None;
+            self.quota_state_last_warn_at = None;
+            self.last_quota_state_error = None;
             self.cds_seed_generation = self.cds_seed_generation.wrapping_add(1);
             self.cds_seed_done = false;
             self.cds_seed_in_flight = false;
@@ -361,6 +412,315 @@ impl AdvisorState {
         }
     }
 
+    /// Configures the plugin-owned quota state file path. Returns `(path_gen, target_path)` when
+    /// the caller should read and merge the file outside the advisor lock.
+    pub fn configure_quota_state_path(
+        &mut self,
+        cfg: &PluginConfig,
+        next_path: Option<PathBuf>,
+        force_reload_if_blocked: bool,
+    ) -> Option<(u64, PathBuf)> {
+        if !cfg.share_quota_bucket_cooldown {
+            if self.quota_state_path.is_some() {
+                self.quota_state_path = None;
+                self.quota_state_path_gen = self.quota_state_path_gen.wrapping_add(1);
+                self.quota_state_dirty = false;
+                self.quota_state_loaded_path = None;
+                self.quota_state_load_blocked_write = false;
+                self.quota_state_last_save_failed_at = None;
+                self.quota_state_last_warn_at = None;
+            }
+            return None;
+        }
+        if self.quota_state_path != next_path {
+            self.quota_state_path = next_path.clone();
+            self.quota_state_path_gen = self.quota_state_path_gen.wrapping_add(1);
+            self.quota_state_dirty = false;
+            self.quota_state_seq = 0;
+            self.quota_state_loaded_path = None;
+            // Fail closed: block disk writes until initial load succeeds (or reports NotFound).
+            self.quota_state_load_blocked_write = next_path.is_some();
+            self.quota_state_last_save_failed_at = None;
+            self.quota_state_last_warn_at = None;
+            self.last_quota_state_error = None;
+        }
+        let target = next_path?;
+        if self.quota_state_loaded_path.as_ref() == Some(&target) {
+            if force_reload_if_blocked && self.quota_state_load_blocked_write {
+                self.quota_state_loaded_path = None;
+                self.quota_state_path_gen = self.quota_state_path_gen.wrapping_add(1);
+                return Some((self.quota_state_path_gen, target));
+            }
+            return None;
+        }
+        Some((self.quota_state_path_gen, target))
+    }
+
+    /// Applies a loaded plugin-owned quota state file (merging tombstones and active cooldowns).
+    /// Returns `(should_persist, should_log_warn)`.
+    pub fn apply_quota_state_load(
+        &mut self,
+        expected_gen: u64,
+        loaded_path: PathBuf,
+        result: Result<Option<QuotaStatePayload>, String>,
+        now: Instant,
+        now_wall: SystemTime,
+    ) -> (bool, bool) {
+        if self.quota_state_path_gen != expected_gen {
+            return (false, false);
+        }
+        self.quota_state_loaded_path = Some(loaded_path);
+        let had_live_before = self.has_live_quota_entries(now);
+        let had_tombstones_before = !self.quota_tombstones.is_empty();
+        match result {
+            Ok(None) => {
+                self.quota_state_load_blocked_write = false;
+                self.quota_state_last_save_failed_at = None;
+                self.last_quota_state_error = None;
+                if had_live_before || had_tombstones_before {
+                    self.quota_state_dirty = true;
+                    return (true, false);
+                }
+                (false, false)
+            }
+            Ok(Some(payload)) => {
+                self.quota_state_load_blocked_write = false;
+                self.quota_state_last_save_failed_at = None;
+                self.last_quota_state_error = None;
+                let file_entries: HashMap<(String, String), (SystemTime, SystemTime)> = payload
+                    .entries
+                    .iter()
+                    .map(|e| ((e.auth_id.clone(), e.bucket.clone()), (e.reset_wall, e.recorded_wall)))
+                    .collect();
+                let file_tombstones: HashMap<(String, String), SystemTime> = payload
+                    .tombstones
+                    .iter()
+                    .map(|t| ((t.auth_id.clone(), t.bucket.clone()), t.cleared_wall))
+                    .collect();
+                // Merge tombstones without per-item eviction overhead, then trim once at the end.
+                for t in payload.tombstones {
+                    let key = (t.auth_id, t.bucket);
+                    let replace = self
+                        .quota_tombstones
+                        .get(&key)
+                        .is_none_or(|&prev| t.cleared_wall > prev);
+                    if replace {
+                        self.quota_tombstones.insert(key, t.cleared_wall);
+                    }
+                }
+                self.trim_quota_tombstones(now_wall);
+                // Purge any already-in-RAM entry (e.g. from earlier `.cds` scan) superseded by a tombstone.
+                let tombstones = &self.quota_tombstones;
+                self.quota_cooldowns.retain(|auth_id, buckets| {
+                    buckets.retain(|bucket, entry| {
+                        entry.reset_at > now
+                            && tombstones
+                                .get(&(auth_id.clone(), bucket.clone()))
+                                .is_none_or(|&cleared| entry.recorded_wall > cleared)
+                    });
+                    !buckets.is_empty()
+                });
+                for e in payload.entries {
+                    let Ok(remaining) = e.reset_wall.duration_since(now_wall) else {
+                        continue;
+                    };
+                    let Some(reset_at) = now.checked_add(remaining) else {
+                        continue;
+                    };
+                    if self.record_quota_bucket_cooldown_internal(
+                        &e.auth_id,
+                        e.bucket,
+                        reset_at,
+                        e.reset_wall,
+                        now,
+                        e.recorded_wall,
+                        true,
+                        false,
+                    ) {
+                        self.total_quota_state_loaded =
+                            self.total_quota_state_loaded.saturating_add(1);
+                    }
+                }
+                let ram_has_newer_entry = had_live_before
+                    && self.quota_cooldowns.iter().any(|(auth_id, buckets)| {
+                        buckets.iter().any(|(bucket, entry)| {
+                            entry.reset_at > now
+                                && file_entries
+                                    .get(&(auth_id.clone(), bucket.clone()))
+                                    .is_none_or(|&(file_reset, file_rec)| {
+                                        entry.reset_wall > file_reset
+                                            || entry.recorded_wall > file_rec
+                                    })
+                        })
+                    });
+                let ram_has_newer_tombstone = had_tombstones_before
+                    && self.quota_tombstones.iter().any(|(key, &cleared)| {
+                        tombstone_is_fresh(cleared, now_wall)
+                            && file_tombstones
+                                .get(key)
+                                .is_none_or(|&file_cleared| cleared > file_cleared)
+                    });
+                if ram_has_newer_entry || ram_has_newer_tombstone {
+                    self.quota_state_dirty = true;
+                    return (true, false);
+                }
+                (false, false)
+            }
+            Err(err) => {
+                // Keep in-memory entries working and never silently overwrite an unreadable or
+                // corrupt state file; surface `state_last_error` until fixed/removed and reloaded.
+                self.quota_state_load_blocked_write = true;
+                self.last_quota_state_error = Some(err);
+                let should_warn = self.quota_state_last_warn_at.is_none_or(|ts| {
+                    now.saturating_duration_since(ts) >= WARN_RATE_LIMIT
+                });
+                if should_warn {
+                    self.quota_state_last_warn_at = Some(now);
+                }
+                (false, should_warn)
+            }
+        }
+    }
+
+    pub fn take_quota_persist_snapshot(
+        &mut self,
+        now: Instant,
+        now_wall: SystemTime,
+        bypass_backoff: bool,
+    ) -> Option<PendingQuotaPersistSnapshot> {
+        let path = self.quota_state_path.clone()?;
+        if self.quota_state_load_blocked_write
+            || self.quota_state_loaded_path.as_ref() != Some(&path)
+            || !self.quota_state_dirty
+        {
+            return None;
+        }
+        if !bypass_backoff
+            && self
+                .quota_state_last_save_failed_at
+                .is_some_and(|ts| now.saturating_duration_since(ts) < ISOLATION_ERROR_BACKOFF)
+        {
+            return None;
+        }
+        self.quota_state_dirty = false;
+        self.quota_state_seq = self.quota_state_seq.wrapping_add(1);
+        let seq = self.quota_state_seq;
+
+        let mut entries = Vec::new();
+        for (auth_id, buckets) in &self.quota_cooldowns {
+            for (bucket, entry) in buckets {
+                if entry.reset_at <= now || entry.reset_wall <= now_wall {
+                    continue;
+                }
+                entries.push(PersistedQuotaRecord {
+                    auth_id: auth_id.clone(),
+                    bucket: bucket.clone(),
+                    reset_wall: entry.reset_wall,
+                    recorded_wall: entry.recorded_wall,
+                });
+            }
+        }
+        let tombstones: Vec<PersistedQuotaTombstone> = self
+            .quota_tombstones
+            .iter()
+            .filter(|(_, cleared)| tombstone_is_fresh(**cleared, now_wall))
+            .map(|((auth_id, bucket), &cleared_wall)| PersistedQuotaTombstone {
+                auth_id: auth_id.clone(),
+                bucket: bucket.clone(),
+                cleared_wall: cleared_wall.min(now_wall),
+            })
+            .collect();
+
+        Some(PendingQuotaPersistSnapshot {
+            path,
+            path_gen: self.quota_state_path_gen,
+            seq,
+            payload: QuotaStatePayload {
+                entries,
+                tombstones,
+            },
+        })
+    }
+
+    /// Completes a save attempt. Returns `true` when the caller should emit a rate-limited warn log.
+    pub fn finish_quota_persist(
+        &mut self,
+        path_gen: u64,
+        seq: u64,
+        now: Instant,
+        result: Result<(), String>,
+    ) -> bool {
+        if self.quota_state_path_gen != path_gen {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                self.quota_state_last_save_failed_at = None;
+                self.total_quota_state_saves = self.total_quota_state_saves.saturating_add(1);
+                if seq >= self.quota_state_seq {
+                    self.last_quota_state_error = None;
+                }
+                false
+            }
+            Err(err) => {
+                self.quota_state_last_save_failed_at = Some(now);
+                self.last_quota_state_error = Some(err);
+                if seq >= self.quota_state_seq {
+                    self.quota_state_dirty = true;
+                }
+                let should_warn = self.quota_state_last_warn_at.is_none_or(|ts| {
+                    now.saturating_duration_since(ts) >= WARN_RATE_LIMIT
+                });
+                if should_warn {
+                    self.quota_state_last_warn_at = Some(now);
+                }
+                should_warn
+            }
+        }
+    }
+
+    fn has_live_quota_entries(&self, now: Instant) -> bool {
+        self.quota_cooldowns
+            .values()
+            .any(|buckets| buckets.values().any(|e| e.reset_at > now))
+    }
+
+    fn trim_quota_tombstones(&mut self, now_wall: SystemTime) {
+        if self.quota_tombstones.len() <= MAX_QUOTA_TOMBSTONES {
+            return;
+        }
+        self.quota_tombstones
+            .retain(|_, ts| tombstone_is_fresh(*ts, now_wall));
+        if self.quota_tombstones.len() <= MAX_QUOTA_TOMBSTONES {
+            return;
+        }
+        let target = MAX_QUOTA_TOMBSTONES.saturating_sub(MAX_QUOTA_TOMBSTONES / 8);
+        let excess = self.quota_tombstones.len().saturating_sub(target);
+        let mut pairs: Vec<((String, String), SystemTime)> = self
+            .quota_tombstones
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        pairs.sort_by_key(|(_, ts)| *ts);
+        for (k, _) in pairs.into_iter().take(excess) {
+            self.quota_tombstones.remove(&k);
+        }
+    }
+
+    fn record_quota_tombstone(&mut self, auth_id: &str, bucket: &str, cleared_wall: SystemTime) {
+        let key = (auth_id.to_string(), bucket.to_string());
+        if let Some(prev) = self.quota_tombstones.get_mut(&key) {
+            if cleared_wall > *prev {
+                *prev = cleared_wall;
+            }
+            return;
+        }
+        if self.quota_tombstones.len() >= MAX_QUOTA_TOMBSTONES {
+            self.trim_quota_tombstones(SystemTime::now());
+        }
+        self.quota_tombstones.insert(key, cleared_wall);
+    }
+
     pub fn mark_cds_seed_needed(&mut self) {
         self.cds_seed_generation = self.cds_seed_generation.wrapping_add(1);
         self.cds_seed_done = false;
@@ -370,6 +730,13 @@ impl AdvisorState {
 
     pub fn begin_cds_seed(&mut self, cfg: &PluginConfig, force: bool, now: Instant) -> Option<u64> {
         if !cfg.share_quota_bucket_cooldown || !cfg.seed_quota_from_cds || self.cds_seed_in_flight {
+            return None;
+        }
+        // Wait until plugin-owned quota state (including tombstones) has finished loading
+        // so stale `.cds` records can never resurrect cleared buckets.
+        if self.quota_state_path.is_some()
+            && self.quota_state_loaded_path != self.quota_state_path
+        {
             return None;
         }
         if !force {
@@ -401,13 +768,13 @@ impl AdvisorState {
         report: CdsSeedReport,
         now: Instant,
         now_wall: SystemTime,
-    ) -> bool {
+    ) -> (bool, bool) {
         if self.cds_seed_generation != expected_gen {
-            return false;
+            return (false, false);
         }
         self.cds_seed_in_flight = false;
         if !cfg.share_quota_bucket_cooldown || !cfg.seed_quota_from_cds {
-            return false;
+            return (false, false);
         }
         self.cds_seed_done = true;
         self.cds_seed_last_failed_at = None;
@@ -415,6 +782,7 @@ impl AdvisorState {
         self.last_cds_dirs = report.searched_dirs;
         self.last_cds_error = report.last_error;
 
+        let mut changed = false;
         for CdsSeedEntry {
             auth_id,
             bucket,
@@ -428,11 +796,21 @@ impl AdvisorState {
             let Some(reset_at) = now.checked_add(remaining) else {
                 continue;
             };
-            if self.record_quota_bucket_cooldown(&auth_id, bucket, reset_at, now, recorded_wall) {
+            if self.record_quota_bucket_cooldown_internal(
+                &auth_id,
+                bucket,
+                reset_at,
+                reset_wall,
+                now,
+                recorded_wall,
+                true,
+                true,
+            ) {
                 self.total_quota_cds_seeded = self.total_quota_cds_seeded.saturating_add(1);
+                changed = true;
             }
         }
-        true
+        (true, changed)
     }
 
     pub fn quota_bucket_snapshot(&self, now: Instant) -> QuotaBucketSnapshot {
@@ -455,6 +833,14 @@ impl AdvisorState {
             cds_files_scanned: self.last_cds_files_scanned,
             cds_dirs: self.last_cds_dirs.clone(),
             cds_last_error: self.last_cds_error.clone(),
+            state_persist_enabled: self.quota_state_path.is_some(),
+            state_path: self
+                .quota_state_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            state_loaded: self.total_quota_state_loaded,
+            state_saves: self.total_quota_state_saves,
+            state_last_error: self.last_quota_state_error.clone(),
         }
     }
 
@@ -488,14 +874,28 @@ impl AdvisorState {
             .is_some()
     }
 
-    fn record_quota_bucket_cooldown(
+    #[allow(clippy::too_many_arguments)]
+    fn record_quota_bucket_cooldown_internal(
         &mut self,
         auth_id: &str,
         bucket: String,
         reset_at: Instant,
+        reset_wall: SystemTime,
         now: Instant,
         recorded_wall: SystemTime,
+        respect_tombstone: bool,
+        mark_dirty: bool,
     ) -> bool {
+        let tkey = (auth_id.to_string(), bucket.clone());
+        if respect_tombstone
+            && self
+                .quota_tombstones
+                .get(&tkey)
+                .is_some_and(|&cleared| recorded_wall <= cleared)
+        {
+            return false;
+        }
+
         let cap = self.auth_stats_cap();
         if !self.quota_cooldowns.contains_key(auth_id) && self.quota_cooldowns.len() >= cap {
             self.quota_cooldowns.retain(|_, buckets| {
@@ -538,15 +938,22 @@ impl AdvisorState {
             }
         };
         if should_update {
+            if !respect_tombstone {
+                self.quota_tombstones.remove(&tkey);
+            }
             buckets.insert(
                 bucket,
                 QuotaBucketEntry {
                     reset_at,
+                    reset_wall,
                     recorded_at: now,
                     recorded_wall,
                 },
             );
             self.total_quota_bucket_recorded = self.total_quota_bucket_recorded.saturating_add(1);
+            if mark_dirty && self.quota_state_path.is_some() {
+                self.quota_state_dirty = true;
+            }
             return true;
         }
         false
@@ -558,23 +965,33 @@ impl AdvisorState {
         bucket: &str,
         req_started_wall: Option<SystemTime>,
         req_started_mono: Option<Instant>,
-    ) {
+        now: Instant,
+    ) -> bool {
+        let mut cleared_wall: Option<SystemTime> = None;
         let mut remove_auth = false;
         if let Some(buckets) = self.quota_cooldowns.get_mut(auth_id) {
             if let Some(entry) = buckets.get(bucket) {
-                let fresh_by_wall = req_started_wall.map(|ts| ts >= entry.recorded_wall);
-                let fresh_by_mono = req_started_mono.map(|ts| ts >= entry.recorded_at);
-                // Only clear if the succeeding request actually started after this 429 was
-                // recorded (preventing an already in-flight request from wiping a fresh 429).
-                let should_clear = match (fresh_by_wall, fresh_by_mono) {
-                    (Some(ok), _) => ok,
-                    (None, Some(ok)) => ok,
-                    (None, None) => true,
-                };
-                if should_clear {
+                if entry.reset_at <= now {
                     buckets.remove(bucket);
-                    self.total_quota_bucket_cleared =
-                        self.total_quota_bucket_cleared.saturating_add(1);
+                } else {
+                    let fresh_by_wall = req_started_wall.map(|ts| ts >= entry.recorded_wall);
+                    let fresh_by_mono = req_started_mono.map(|ts| ts >= entry.recorded_at);
+                    // Only clear if the succeeding request actually started after this 429 was
+                    // recorded (preventing an already in-flight request from wiping a fresh 429).
+                    let should_clear = match (fresh_by_wall, fresh_by_mono) {
+                        (Some(ok), _) => ok,
+                        (None, Some(ok)) => ok,
+                        (None, None) => true,
+                    };
+                    if should_clear {
+                        let cw = req_started_wall
+                            .unwrap_or_else(SystemTime::now)
+                            .max(entry.recorded_wall);
+                        buckets.remove(bucket);
+                        self.total_quota_bucket_cleared =
+                            self.total_quota_bucket_cleared.saturating_add(1);
+                        cleared_wall = Some(cw);
+                    }
                 }
             }
             remove_auth = buckets.is_empty();
@@ -582,6 +999,14 @@ impl AdvisorState {
         if remove_auth {
             self.quota_cooldowns.remove(auth_id);
         }
+        if let Some(cw) = cleared_wall {
+            self.record_quota_tombstone(auth_id, bucket, cw);
+            if self.quota_state_path.is_some() {
+                self.quota_state_dirty = true;
+            }
+            return true;
+        }
+        false
     }
 
     #[cfg(test)]
@@ -757,10 +1182,10 @@ impl AdvisorState {
         }
     }
 
-    pub fn record_usage(&mut self, record: &UsageRecord, cfg: &PluginConfig) {
+    pub fn record_usage(&mut self, record: &UsageRecord, cfg: &PluginConfig) -> bool {
         let auth_id = record.auth_id.trim();
         if auth_id.is_empty() {
-            return;
+            return false;
         }
         let now = Instant::now();
         self.prune_stale(now);
@@ -781,6 +1206,7 @@ impl AdvisorState {
         let stats = self.auth_stats.entry(auth_id.to_string()).or_default();
         stats.total_requests = stats.total_requests.saturating_add(1);
         stats.touch(now);
+        let mut quota_changed = false;
         if record.failed {
             let (status, body) = match record.failure.as_ref() {
                 Some(f) => (f.status_code, f.body.as_str()),
@@ -801,6 +1227,7 @@ impl AdvisorState {
                 let now_wall = SystemTime::now();
                 if let Some(exhaustion) = parse_quota_exhaustion(status, body, now_wall)
                     && let Some(reset_at) = now.checked_add(exhaustion.duration)
+                    && let Some(reset_wall) = now_wall.checked_add(exhaustion.duration)
                 {
                     let record_model = if !record.model.trim().is_empty() {
                         record.model.as_str()
@@ -808,17 +1235,29 @@ impl AdvisorState {
                         exhaustion.metadata_model.as_deref().unwrap_or("")
                     };
                     if let Some(bucket) = antigravity_quota_bucket(record_model) {
-                        self.record_quota_bucket_cooldown(auth_id, bucket, reset_at, now, now_wall);
+                        quota_changed |= self.record_quota_bucket_cooldown_internal(
+                            auth_id,
+                            bucket,
+                            reset_at,
+                            reset_wall,
+                            now,
+                            now_wall,
+                            false,
+                            true,
+                        );
                     }
                     if let Some(meta_model) = exhaustion.metadata_model.as_deref()
                         && let Some(meta_bucket) = antigravity_quota_bucket(meta_model)
                     {
-                        self.record_quota_bucket_cooldown(
+                        quota_changed |= self.record_quota_bucket_cooldown_internal(
                             auth_id,
                             meta_bucket,
                             reset_at,
+                            reset_wall,
                             now,
                             now_wall,
+                            false,
+                            true,
                         );
                     }
                 }
@@ -835,13 +1274,15 @@ impl AdvisorState {
             } else {
                 None
             };
-            self.clear_quota_bucket_cooldown_if_fresh(
+            quota_changed |= self.clear_quota_bucket_cooldown_if_fresh(
                 auth_id,
                 &bucket,
                 req_started_wall,
                 req_started_mono,
+                now,
             );
         }
+        quota_changed
     }
 
     pub fn observe_binding_outcome(&mut self, event: &SessionBindingOutcomeEvent) {
@@ -2131,6 +2572,9 @@ impl AdvisorState {
             buckets.retain(|_, entry| entry.reset_at > now);
             !buckets.is_empty()
         });
+        let now_wall = SystemTime::now();
+        self.quota_tombstones
+            .retain(|_, cleared| tombstone_is_fresh(*cleared, now_wall));
         if self.quota_cooldowns.len() > stats_cap {
             evict_oldest_entries(
                 &mut self.quota_cooldowns,

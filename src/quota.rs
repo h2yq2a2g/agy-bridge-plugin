@@ -544,7 +544,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const MAX_CDS_SCAN_DEPTH: usize = 3;
 const MAX_CDS_FILES: usize = 4_096;
@@ -1017,6 +1017,424 @@ pub fn parse_cds_bytes(bytes: &[u8], now_wall: SystemTime) -> Result<Vec<CdsSeed
     }
 
     Ok(best_by_key.into_values().collect())
+}
+
+// ---------------------------------------------------------------------------
+// Plugin-owned persistent shared quota-bucket state file (atomic JSON)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_QUOTA_STATE_FILENAME: &str = "agy-bridge-quota-state.json";
+const QUOTA_STATE_VERSION: u32 = 1;
+const MAX_QUOTA_STATE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_QUOTA_STATE_ENTRIES: usize = 16_384;
+pub const MAX_QUOTA_TOMBSTONES: usize = 16_384;
+
+/// Returns true unless `cleared` is strictly older than `MAX_QUOTA_COOLDOWN` behind `now_wall`.
+/// Backward wall-clock steps (`cleared > now_wall`) are treated as age 0 so active tombstones are
+/// never prematurely dropped by NTP slew or slightly skewed `requested_at` headers.
+pub fn tombstone_is_fresh(cleared: SystemTime, now_wall: SystemTime) -> bool {
+    match now_wall.duration_since(cleared) {
+        Ok(age) => age <= MAX_QUOTA_COOLDOWN,
+        Err(_) => true,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedQuotaRecord {
+    pub auth_id: String,
+    pub bucket: String,
+    pub reset_wall: SystemTime,
+    pub recorded_wall: SystemTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedQuotaTombstone {
+    pub auth_id: String,
+    pub bucket: String,
+    pub cleared_wall: SystemTime,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct QuotaStatePayload {
+    pub entries: Vec<PersistedQuotaRecord>,
+    pub tombstones: Vec<PersistedQuotaTombstone>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct QuotaStateFileEnvelope {
+    #[serde(default)]
+    version: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
+    updated_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    entries: Vec<QuotaStateFileEntry>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    tombstones: Vec<QuotaStateFileTombstone>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuotaStateFileEntry {
+    auth_id: String,
+    bucket: String,
+    reset_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    recorded_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuotaStateFileTombstone {
+    auth_id: String,
+    bucket: String,
+    cleared_at: String,
+}
+
+#[derive(Debug, Serialize)]
+struct QuotaStateFileEnvelopeRef<'a> {
+    version: u32,
+    updated_at: &'a str,
+    entries: &'a [QuotaStateFileEntry],
+    tombstones: &'a [QuotaStateFileTombstone],
+}
+
+/// Resolves the plugin-owned quota-bucket persistence file path.
+///
+/// - When `configured` is `"disabled"`, `"none"`, or `"off"` (case-insensitive), returns `None`.
+/// - When `configured` is non-empty, returns that explicit path.
+/// - When `configured` is empty and `allow_auto` is true, returns `./plugins/agy-bridge-quota-state.json`
+///   only if `./plugins` already exists as a real directory (so non-CPA contexts and unit tests never
+///   create stray folders).
+pub fn resolve_quota_state_path(configured: &str, allow_auto: bool) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        if trimmed.eq_ignore_ascii_case("disabled")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    if !allow_auto {
+        return None;
+    }
+    let plugins_dir = Path::new("plugins");
+    if let Ok(meta) = fs::symlink_metadata(plugins_dir)
+        && !is_reparse_or_symlink(&meta, &meta.file_type())
+        && meta.is_dir()
+    {
+        return Some(plugins_dir.join(DEFAULT_QUOTA_STATE_FILENAME));
+    }
+    None
+}
+
+/// Loads and validates persisted shared quota-bucket entries and clear tombstones.
+/// Returns `Ok(None)` when the file does not yet exist.
+pub fn load_quota_state_file(
+    path: &Path,
+    now_wall: SystemTime,
+) -> Result<Option<QuotaStatePayload>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("stat {}: {err}", path.display())),
+    };
+    if is_reparse_or_symlink(&meta, &meta.file_type()) {
+        return Err(format!(
+            "refusing to read symlink/reparse quota state file {}",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "quota state path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_QUOTA_STATE_BYTES as u64 {
+        return Err(format!(
+            "quota state file exceeds {MAX_QUOTA_STATE_BYTES} bytes: {}",
+            path.display()
+        ));
+    }
+    let bytes = fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    parse_quota_state_bytes(&bytes, now_wall)
+        .map(Some)
+        .map_err(|err| format!("parse {}: {err}", path.display()))
+}
+
+pub fn parse_quota_state_bytes(
+    bytes: &[u8],
+    now_wall: SystemTime,
+) -> Result<QuotaStatePayload, String> {
+    let trimmed = std::str::from_utf8(bytes)
+        .map_err(|e| format!("utf-8 error: {e}"))?
+        .trim();
+    if trimmed.is_empty() {
+        return Err("empty quota state file".to_string());
+    }
+    let env: QuotaStateFileEnvelope =
+        serde_json::from_str(trimmed).map_err(|e| format!("json error: {e}"))?;
+    if env.version > QUOTA_STATE_VERSION {
+        return Err(format!("unsupported version {}", env.version));
+    }
+
+    let mut tombstones_by_key: std::collections::HashMap<(String, String), SystemTime> =
+        std::collections::HashMap::new();
+    for t in env.tombstones {
+        let auth_id = t.auth_id.trim();
+        let bucket = t.bucket.trim().to_ascii_lowercase();
+        if auth_id.is_empty() || bucket.is_empty() {
+            continue;
+        }
+        let Some(cleared_wall) = parse_rfc3339_system_time(&t.cleared_at) else {
+            continue;
+        };
+        let clamped_cleared = cleared_wall.min(now_wall);
+        if !tombstone_is_fresh(clamped_cleared, now_wall) {
+            continue;
+        }
+        let key = (auth_id.to_string(), bucket);
+        let replace = tombstones_by_key
+            .get(&key)
+            .is_none_or(|&prev| clamped_cleared > prev);
+        if replace {
+            tombstones_by_key.insert(key, clamped_cleared);
+        }
+    }
+
+    let mut best_entries: std::collections::HashMap<(String, String), PersistedQuotaRecord> =
+        std::collections::HashMap::new();
+    for e in env.entries {
+        let auth_id = e.auth_id.trim();
+        let bucket = e.bucket.trim().to_ascii_lowercase();
+        if auth_id.is_empty() || bucket.is_empty() {
+            continue;
+        }
+        let Some(raw_reset) = parse_rfc3339_system_time(&e.reset_at) else {
+            continue;
+        };
+        let Ok(remaining) = raw_reset.duration_since(now_wall) else {
+            continue;
+        };
+        if remaining < MIN_QUOTA_COOLDOWN {
+            continue;
+        }
+        let clamped_reset = now_wall
+            .checked_add(remaining.min(MAX_QUOTA_COOLDOWN))
+            .unwrap_or(raw_reset);
+        let recorded_wall = parse_rfc3339_system_time(&e.recorded_at)
+            .map(|ts| ts.min(now_wall))
+            .unwrap_or(now_wall);
+        let key = (auth_id.to_string(), bucket.clone());
+        if tombstones_by_key
+            .get(&key)
+            .is_some_and(|&cleared| recorded_wall <= cleared)
+        {
+            continue;
+        }
+        let replace = best_entries.get(&key).is_none_or(|prev| {
+            clamped_reset > prev.reset_wall
+                || (clamped_reset == prev.reset_wall && recorded_wall > prev.recorded_wall)
+        });
+        if replace {
+            best_entries.insert(
+                key,
+                PersistedQuotaRecord {
+                    auth_id: auth_id.to_string(),
+                    bucket,
+                    reset_wall: clamped_reset,
+                    recorded_wall,
+                },
+            );
+        }
+    }
+
+    let mut entries: Vec<PersistedQuotaRecord> = best_entries.into_values().collect();
+    if entries.len() > MAX_QUOTA_STATE_ENTRIES {
+        entries.sort_by_key(|e| std::cmp::Reverse(e.reset_wall));
+        entries.truncate(MAX_QUOTA_STATE_ENTRIES);
+    }
+    let mut tombstones: Vec<PersistedQuotaTombstone> = tombstones_by_key
+        .into_iter()
+        .map(|((auth_id, bucket), cleared_wall)| PersistedQuotaTombstone {
+            auth_id,
+            bucket,
+            cleared_wall,
+        })
+        .collect();
+    if tombstones.len() > MAX_QUOTA_TOMBSTONES {
+        tombstones.sort_by_key(|t| std::cmp::Reverse(t.cleared_wall));
+        tombstones.truncate(MAX_QUOTA_TOMBSTONES);
+    }
+
+    Ok(QuotaStatePayload {
+        entries,
+        tombstones,
+    })
+}
+
+/// Atomically writes shared quota-bucket state to `path` (temp file + rename, mode `0o600` on Unix).
+pub fn save_quota_state_file(
+    path: &Path,
+    payload: &QuotaStatePayload,
+    now_wall: SystemTime,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("mkdir {}: {err}", parent.display()))?;
+    }
+
+    // Prioritize longest-remaining cooldowns and freshest tombstones before truncating, then
+    // sort deterministically by `(auth_id, bucket)` for clean diffs.
+    let mut live_entries: Vec<&PersistedQuotaRecord> = payload
+        .entries
+        .iter()
+        .filter(|e| e.reset_wall > now_wall)
+        .collect();
+    if live_entries.len() > MAX_QUOTA_STATE_ENTRIES {
+        live_entries.sort_by_key(|e| std::cmp::Reverse(e.reset_wall));
+        live_entries.truncate(MAX_QUOTA_STATE_ENTRIES);
+    }
+    let mut entries: Vec<QuotaStateFileEntry> = live_entries
+        .into_iter()
+        .map(|e| QuotaStateFileEntry {
+            auth_id: e.auth_id.clone(),
+            bucket: e.bucket.clone(),
+            reset_at: crate::restore::format_system_time_rfc3339(e.reset_wall),
+            recorded_at: crate::restore::format_system_time_rfc3339(e.recorded_wall.min(now_wall)),
+        })
+        .collect();
+    entries.sort_by(|a, b| a.auth_id.cmp(&b.auth_id).then_with(|| a.bucket.cmp(&b.bucket)));
+
+    let mut fresh_tombstones: Vec<(&PersistedQuotaTombstone, SystemTime)> = payload
+        .tombstones
+        .iter()
+        .filter(|t| tombstone_is_fresh(t.cleared_wall, now_wall))
+        .map(|t| (t, t.cleared_wall.min(now_wall)))
+        .collect();
+    if fresh_tombstones.len() > MAX_QUOTA_TOMBSTONES {
+        fresh_tombstones.sort_by_key(|(_, cw)| std::cmp::Reverse(*cw));
+        fresh_tombstones.truncate(MAX_QUOTA_TOMBSTONES);
+    }
+    let mut tombstones: Vec<QuotaStateFileTombstone> = fresh_tombstones
+        .into_iter()
+        .map(|(t, cw)| QuotaStateFileTombstone {
+            auth_id: t.auth_id.clone(),
+            bucket: t.bucket.clone(),
+            cleared_at: crate::restore::format_system_time_rfc3339(cw),
+        })
+        .collect();
+    tombstones.sort_by(|a, b| a.auth_id.cmp(&b.auth_id).then_with(|| a.bucket.cmp(&b.bucket)));
+
+    let updated_at = crate::restore::format_system_time_rfc3339(now_wall);
+    let mut encoded = serde_json::to_vec(&QuotaStateFileEnvelopeRef {
+        version: QUOTA_STATE_VERSION,
+        updated_at: &updated_at,
+        entries: &entries,
+        tombstones: &tombstones,
+    })
+    .map_err(|err| format!("encode quota state: {err}"))?;
+    if encoded.len() > MAX_QUOTA_STATE_BYTES {
+        // Shrink tombstones first, then earliest-expiring entries, so saved files always stay loadable.
+        while encoded.len() > MAX_QUOTA_STATE_BYTES && !tombstones.is_empty() {
+            let keep = tombstones.len() / 2;
+            tombstones.truncate(keep);
+            encoded = serde_json::to_vec(&QuotaStateFileEnvelopeRef {
+                version: QUOTA_STATE_VERSION,
+                updated_at: &updated_at,
+                entries: &entries,
+                tombstones: &tombstones,
+            })
+            .map_err(|err| format!("encode quota state: {err}"))?;
+        }
+        if encoded.len() > MAX_QUOTA_STATE_BYTES {
+            let mut by_reset: Vec<QuotaStateFileEntry> = entries;
+            by_reset.sort_by(|a, b| b.reset_at.cmp(&a.reset_at));
+            while encoded.len() > MAX_QUOTA_STATE_BYTES && !by_reset.is_empty() {
+                let keep = by_reset.len() / 2;
+                by_reset.truncate(keep);
+                encoded = serde_json::to_vec(&QuotaStateFileEnvelopeRef {
+                    version: QUOTA_STATE_VERSION,
+                    updated_at: &updated_at,
+                    entries: &by_reset,
+                    tombstones: &[],
+                })
+                .map_err(|err| format!("encode quota state: {err}"))?;
+            }
+        }
+        if encoded.len() > MAX_QUOTA_STATE_BYTES {
+            return Err(format!(
+                "quota state payload exceeds {MAX_QUOTA_STATE_BYTES} bytes"
+            ));
+        }
+    }
+
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nonce = now_wall
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(DEFAULT_QUOTA_STATE_FILENAME),
+        std::process::id(),
+        nonce,
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|err| format!("create {}: {err}", tmp_path.display()))?;
+    let write_res = (|| -> Result<(), std::io::Error> {
+        use std::io::Write;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {err}", tmp_path.display()));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && is_reparse_or_symlink(&meta, &meta.file_type())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "refusing to replace symlink/reparse quota state file {}",
+            path.display()
+        ));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "rename {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 fn is_leap_year(y: i64) -> bool {
