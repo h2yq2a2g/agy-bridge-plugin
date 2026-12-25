@@ -1,5 +1,16 @@
-# Recommended CLIProxyAPI (v8.1.29+) configuration for agy-bridge + agy-bridge-plugin.
-# Merge these sections into your CPA config.yaml.
+# Recommended CLIProxyAPI (v8.1.36+) configuration for agy-bridge + agy-bridge-plugin.
+# Merge these sections into your CPA config.yaml (this plugin never edits CPA's config.yaml).
+#
+# Quick profile guide:
+#   - Local / EasyCLIProxyAPI (no per-account proxy_url):
+#       Set `block_unproxied_antigravity_auths: false` (REQUIRED, or requests return HTTP 503!)
+#       and `sticky_session_scheduler: false`. EasyCLIProxyAPI defaults to
+#       `disable-cooling: true` / `save-cooldown-status: false`; flip them to `false` / `true`
+#       below if you want persistent 429 quota cooldowns.
+#   - Server / Multi-Account Fleet (dedicated per-account proxy_url):
+#       Use the defaults shown below (`block_unproxied_antigravity_auths: true`,
+#       `sticky_session_scheduler: true`, `routing.session-affinity: false`,
+#       `max-retry-credentials: 0`).
 
 # 1. Routing & retry setup
 #    Option A (Recommended for large account pools / 100s of Antigravity accounts):
@@ -35,7 +46,10 @@ oauth:
       refresh-mode: proactive
       skip-refresh-on-tos-violation: true
       # Fleet circuit breaker: pause the entire Antigravity pool immediately on the first TOS_VIOLATION.
+      # Set "0" to disable fleet-wide pause if you prefer per-account isolation only.
       tos-pause-window: "6h"
+      # Matches Antigravity Hub 2.43.1 threshold (-1 disables gzip, 0 considers every body).
+      gzip-request-min-bytes: 1024
       strict-hub-envelope: true
       connection-pool:
         enabled: true
@@ -77,6 +91,7 @@ plugins:
 
       # Fail-closed outbound guard: reject Antigravity credentials with missing/invalid proxy_url
       # before CPA can fail open to bare host IP.
+      # IMPORTANT: Set `false` for local / EasyCLIProxyAPI installs without per-account proxy_url.
       block_unproxied_antigravity_auths: true
 
       # Optional stricter guard: also reject Antigravity credentials sharing a proxy route with another auth.

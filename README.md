@@ -27,7 +27,7 @@ Lean native **CLIProxyAPI (v8.1.36+, Dual ABI v1/v2, Plugin Schema v16)** dynami
 5. **Schema v16 Session Binding Restore (`session_binding_restorer`)**
    - Opts in automatically when `sticky_session_scheduler: false` and host supports Schema v16 (`session_binding.restore.{lookup,event,release}`), keeping opaque hints in RAM or persisting atomically when `session_restore_state_path` is set.
 
-5. **Read-Only Fleet Isolation Audit (`GET /v0/management/agy-bridge/status`)**
+6. **Read-Only Fleet Isolation Audit (`GET /v0/management/agy-bridge/status`)**
    - Incremental `(path, size, modtime)` cache avoids redundant `host.auth.get` RPCs across 500+ account fleets (pass `?refresh=1` to force a rescan).
    - Reports per-credential proxy isolation status (with proxy credentials unconditionally masked), stale per-file `user_agent` warnings, `credentials_blocked`, `web_search_normalized`, and live `in_flight` stats.
    - Strictly read-only: **never** writes auth files or calls `host.auth.save`.
@@ -49,9 +49,72 @@ Output library:
 
 ### 2. Install via CPA Plugin Store or Manually
 
-Add the store source to CPA's `config.yaml` (see [`config.example.yaml`](./config.example.yaml)):
+> **Note on CPA `config.yaml`:** CLIProxyAPI intentionally does not expose a config-write callback to plugins, and different deployments require opposite safety defaults (for example, `block_unproxied_antigravity_auths` must be `true` on proxied multi-account servers but `false` on unproxied local installs). Merge the matching profile below into CPA's `config.yaml` (full annotated reference in [`config.example.yaml`](./config.example.yaml)).
+
+#### Profile A — Local / EasyCLIProxyAPI (no per-account `proxy_url`)
+
+- **Important:** The plugin defaults `block_unproxied_antigravity_auths: true` to protect bare server IPs. If your local Antigravity auth JSON has no `proxy_url`, you **must** set `block_unproxied_antigravity_auths: false` or requests will be rejected with HTTP 503.
+- **Installing manually on EasyCLIProxyAPI (Windows):** Extract the release `.zip` first (EasyCLIProxyAPI's local installer requires a `.dll`, not a `.zip`), then either pick `agy-bridge-plugin.dll` in the UI or copy it to:
+  `%LOCALAPPDATA%\EasyCLIProxyAPI\cpa-core\plugins\windows\amd64\agy-bridge-plugin-v<version>.dll`
+- **GitHub API `429` (`plugin_store_rate_limited`) when installing from the Store:** Unauthenticated GitHub API requests share a `60/hour` IP limit. Wait until `retry_at`, set `server.github-token` in CPA, or install the extracted binary manually above.
 
 ```yaml
+# Optional: EasyCLIProxyAPI defaults to disable-cooling: true / save-cooldown-status: false.
+# Enable cooling + persistence if you want CPA and this plugin to remember 429 quota resets.
+routing:
+  cooldown:
+    disable-cooling: false
+    save-cooldown-status: true
+
+plugins:
+  enabled: true
+  dir: "plugins"
+  store-sources:
+    - "https://raw.githubusercontent.com/h2yq2a2g/agy-bridge-plugin/main/registry.json"
+  configs:
+    agy-bridge-plugin:
+      enabled: true
+      inject_thinking_metadata: true
+      normalize_gemini_web_search: true
+      block_unproxied_antigravity_auths: false
+      sticky_session_scheduler: false
+      share_quota_bucket_cooldown: true
+      seed_quota_from_cds: true
+      quota_state_path: ""
+```
+
+#### Profile B — Server / Multi-Account Fleet (dedicated per-account `proxy_url`)
+
+Recommended for fleets with tens or hundreds of proxied Antigravity accounts (unlimited cross-account failover, strict proxy-isolation guard, and persistent shared quota buckets):
+
+```yaml
+routing:
+  strategy: "weighted-round-robin"
+  session-affinity: false
+  session-affinity-subagents: false
+  cooldown:
+    disable-cooling: false
+    save-cooldown-status: true
+  retry:
+    request-retry: 3
+    max-retry-credentials: 0   # 0 = unlimited credentials per retry round
+    max-retry-interval: 30
+
+oauth:
+  providers:
+    antigravity:
+      user-agent-platform: "windows/amd64"
+      refresh-mode: "proactive"
+      skip-refresh-on-tos-violation: true
+      # Set "6h" to pause the whole pool on first TOS_VIOLATION, or "0" to disable fleet-wide pause.
+      tos-pause-window: "6h"
+      gzip-request-min-bytes: 1024   # Matches Antigravity Hub 2.43.1 threshold (0 = compress all; -1 = off)
+      strict-hub-envelope: true
+      connection-pool:
+        enabled: true
+        reuse-within-turn: true
+        share-with-probes: true
+
 plugins:
   enabled: true
   dir: "plugins"
