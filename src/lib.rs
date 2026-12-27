@@ -34,8 +34,8 @@ use crate::abi::{
     RpcLifecycleRequest, RpcRegistration, SchedulerPickRequest, SchedulerPickResponse,
     SessionBindingOutcomeEvent, SessionBindingRestoreEvent, SessionBindingRestoreLookupRequest,
     SessionBindingRestoreLookupResponse, SessionBindingRestoreReleaseEvent, UsageRecord,
-    c_str_to_str, clear_host_api_v1_if_active, decode_base64_opt, err_envelope_bytes, free_buffer,
-    has_host_api, host_log, install_host_api, ok_envelope_bytes, write_buffer,
+    c_str_to_str, decode_base64_opt, err_envelope_bytes, free_buffer, has_host_api, host_log,
+    install_host_api, ok_envelope_bytes, unregister_host_api_v1, write_buffer,
 };
 use crate::advisor::{
     AdvisorState, AuthIsolationProfile, CachedAuthFileMeta, build_profile_map,
@@ -83,6 +83,105 @@ impl Drop for RefreshGuard<'_> {
     }
 }
 
+#[derive(Default)]
+struct QuotaPersistWorkerState {
+    started: bool,
+    dirty: bool,
+    flush_requested: bool,
+    shutdown: bool,
+    pending_gen: u64,
+    completed_gen: u64,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct QuotaPersistShared {
+    advisor: Arc<Mutex<AdvisorState>>,
+    io_mu: Mutex<()>,
+    state: Mutex<QuotaPersistWorkerState>,
+    condvar: Condvar,
+}
+
+fn persist_quota_state_with(
+    io_mu: &Mutex<()>,
+    advisor: &Mutex<AdvisorState>,
+    bypass_backoff: bool,
+) {
+    let warn_msg = {
+        let _io_guard = io_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let now_wall = std::time::SystemTime::now();
+        let Some(snap) = advisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_quota_persist_snapshot(now, now_wall, bypass_backoff)
+        else {
+            return;
+        };
+        let result = crate::quota::save_quota_state_file(&snap.path, &snap.payload, now_wall);
+        let err_msg = result.as_ref().err().cloned();
+        let finish_now = Instant::now();
+        let should_warn = advisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish_quota_persist(snap.path_gen, snap.seq, finish_now, result);
+        should_warn.then_some(err_msg).flatten()
+    };
+    // `io_mu` and `advisor` are both dropped before invoking `host_log`.
+    if let Some(msg) = warn_msg {
+        host_log(
+            "warn",
+            &format!("{PLUGIN_NAME}: failed to save quota state file: {msg}"),
+            None,
+        );
+    }
+}
+
+fn quota_persist_worker_loop(shared: Arc<QuotaPersistShared>) {
+    struct WorkerExitGuard {
+        shared: Arc<QuotaPersistShared>,
+    }
+    impl Drop for WorkerExitGuard {
+        fn drop(&mut self) {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.shutdown {
+                state.started = false;
+                state.thread = None;
+            }
+            self.shared.condvar.notify_all();
+        }
+    }
+
+    let _exit_guard = WorkerExitGuard {
+        shared: Arc::clone(&shared),
+    };
+    loop {
+        let (target_gen, bypass_backoff, exiting) = {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !state.dirty && !state.flush_requested && !state.shutdown {
+                state = shared
+                    .condvar
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            let target_gen = state.pending_gen;
+            let bypass_backoff = state.flush_requested || state.shutdown;
+            let exiting = state.shutdown;
+            state.dirty = false;
+            state.flush_requested = false;
+            (target_gen, bypass_backoff, exiting)
+        };
+        persist_quota_state_with(&shared.io_mu, &shared.advisor, bypass_backoff);
+        {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.completed_gen = target_gen;
+            shared.condvar.notify_all();
+            if exiting && !state.dirty && !state.flush_requested {
+                break;
+            }
+        }
+    }
+}
+
 /// Lock-partitioned plugin runtime designed for 200–500+ account, high-concurrency workloads:
 /// - Zero SSE stream interception overhead (CPA natively strips `cpaUsageMetadata` & keeps `modelVersion`).
 /// - `config` uses `RwLock<Arc<PluginConfig>>` for lock-free parallel reads.
@@ -93,8 +192,7 @@ pub struct PluginRuntime {
     config: RwLock<Arc<PluginConfig>>,
     negotiated_schema: AtomicU32,
     isolation_refresh: (Mutex<RefreshCoordinator>, Condvar),
-    advisor: Mutex<AdvisorState>,
-    quota_persist_mu: Mutex<()>,
+    quota_persist: Arc<QuotaPersistShared>,
     restore: Mutex<SessionRestoreStore>,
     thinking_catalog: ThinkingCatalogCache,
 }
@@ -105,11 +203,21 @@ impl Default for PluginRuntime {
             config: RwLock::new(Arc::new(PluginConfig::default())),
             negotiated_schema: AtomicU32::new(0),
             isolation_refresh: (Mutex::new(RefreshCoordinator::default()), Condvar::new()),
-            advisor: Mutex::new(AdvisorState::default()),
-            quota_persist_mu: Mutex::new(()),
+            quota_persist: Arc::new(QuotaPersistShared {
+                advisor: Arc::new(Mutex::new(AdvisorState::default())),
+                io_mu: Mutex::new(()),
+                state: Mutex::new(QuotaPersistWorkerState::default()),
+                condvar: Condvar::new(),
+            }),
             restore: Mutex::new(SessionRestoreStore::default()),
             thinking_catalog: ThinkingCatalogCache::default(),
         }
+    }
+}
+
+impl Drop for PluginRuntime {
+    fn drop(&mut self) {
+        self.shutdown_quota_persist_worker();
     }
 }
 
@@ -133,7 +241,7 @@ impl PluginRuntime {
     }
 
     pub fn with_advisor<R>(&self, f: impl FnOnce(&mut AdvisorState) -> R) -> R {
-        match self.advisor.lock() {
+        match self.quota_persist.advisor.lock() {
             Ok(mut guard) => f(&mut guard),
             Err(poisoned) => f(&mut poisoned.into_inner()),
         }
@@ -173,6 +281,8 @@ impl PluginRuntime {
         });
         let registration = build_registration(host_schema_version, &parsed);
 
+        // Flush any queued async quota persistence before changing `quota_state_path_gen`.
+        self.flush_quota_state_sync();
         // Publish config before updating advisor/restore state so concurrent picks immediately see
         // the new mode and never repopulate cleared sticky/correlation/restore maps across the toggle.
         self.set_config(parsed);
@@ -357,8 +467,119 @@ impl PluginRuntime {
         let cfg = self.config_snapshot();
         let quota_changed = self.with_advisor(|advisor| advisor.record_usage(record, &cfg));
         if quota_changed {
-            self.persist_quota_state_if_dirty(false);
+            self.schedule_quota_state_persist();
         }
+    }
+
+    pub(crate) fn schedule_quota_state_persist(&self) {
+        let spawn_failed = {
+            let mut state = self
+                .quota_persist
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.shutdown {
+                return;
+            }
+            state.dirty = true;
+            state.pending_gen = state.pending_gen.saturating_add(1);
+            if !state.started {
+                let shared = Arc::clone(&self.quota_persist);
+                match std::thread::Builder::new()
+                    .name("agy-quota-persist".to_string())
+                    .spawn(move || quota_persist_worker_loop(shared))
+                {
+                    Ok(handle) => {
+                        state.started = true;
+                        state.thread = Some(handle);
+                        self.quota_persist.condvar.notify_one();
+                        false
+                    }
+                    Err(_) => true,
+                }
+            } else {
+                self.quota_persist.condvar.notify_one();
+                false
+            }
+        };
+        if spawn_failed {
+            persist_quota_state_with(&self.quota_persist.io_mu, &self.quota_persist.advisor, false);
+        }
+    }
+
+    pub(crate) fn flush_quota_state_sync(&self) {
+        let mut state = self
+            .quota_persist
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !state.started {
+            drop(state);
+            persist_quota_state_with(&self.quota_persist.io_mu, &self.quota_persist.advisor, true);
+            return;
+        }
+        state.flush_requested = true;
+        state.pending_gen = state.pending_gen.saturating_add(1);
+        let target_gen = state.pending_gen;
+        self.quota_persist.condvar.notify_all();
+        while state.started && state.completed_gen < target_gen {
+            state = self
+                .quota_persist
+                .condvar
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        let worker_exited = !state.started;
+        drop(state);
+        if worker_exited {
+            persist_quota_state_with(&self.quota_persist.io_mu, &self.quota_persist.advisor, true);
+        }
+    }
+
+    fn shutdown_quota_persist_worker(&self) {
+        let handle = {
+            let mut state = self
+                .quota_persist
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !state.started && state.thread.is_none() {
+                drop(state);
+                persist_quota_state_with(
+                    &self.quota_persist.io_mu,
+                    &self.quota_persist.advisor,
+                    true,
+                );
+                return;
+            }
+            if let Some(handle) = state.thread.take() {
+                state.shutdown = true;
+                state.flush_requested = true;
+                state.pending_gen = state.pending_gen.saturating_add(1);
+                self.quota_persist.condvar.notify_all();
+                handle
+            } else {
+                while state.started {
+                    state = self
+                        .quota_persist
+                        .condvar
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                return;
+            }
+        };
+        let _ = handle.join();
+        let mut state = self
+            .quota_persist
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.started = false;
+        state.shutdown = false;
+        state.dirty = false;
+        state.flush_requested = false;
+        self.quota_persist.condvar.notify_all();
     }
 
     pub(crate) fn load_quota_state_if_needed(&self, force_reload_if_blocked: bool) {
@@ -374,28 +595,33 @@ impl PluginRuntime {
     }
 
     fn execute_quota_state_load(&self, path_gen: u64, target_path: std::path::PathBuf) {
-        let _io_guard = self
-            .quota_persist_mu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let load_wall = std::time::SystemTime::now();
-        let result = crate::quota::load_quota_state_file(&target_path, load_wall);
-        let loaded_summary = result
-            .as_ref()
-            .ok()
-            .and_then(|opt| opt.as_ref().map(|p| (p.entries.len(), p.tombstones.len())));
-        let err_msg = result.as_ref().err().cloned();
-        let apply_now = Instant::now();
-        let apply_wall = std::time::SystemTime::now();
-        let (should_persist, should_warn) = self.with_advisor(|advisor| {
-            advisor.apply_quota_state_load(
-                path_gen,
-                target_path.clone(),
-                result,
-                apply_now,
-                apply_wall,
-            )
-        });
+        let (loaded_summary, err_msg, should_persist, should_warn) = {
+            let _io_guard = self
+                .quota_persist
+                .io_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let load_wall = std::time::SystemTime::now();
+            let result = crate::quota::load_quota_state_file(&target_path, load_wall);
+            let loaded_summary = result
+                .as_ref()
+                .ok()
+                .and_then(|opt| opt.as_ref().map(|p| (p.entries.len(), p.tombstones.len())));
+            let err_msg = result.as_ref().err().cloned();
+            let apply_now = Instant::now();
+            let apply_wall = std::time::SystemTime::now();
+            let (should_persist, should_warn) = self.with_advisor(|advisor| {
+                advisor.apply_quota_state_load(
+                    path_gen,
+                    target_path.clone(),
+                    result,
+                    apply_now,
+                    apply_wall,
+                )
+            });
+            (loaded_summary, err_msg, should_persist, should_warn)
+        };
+        // `io_mu` is released before calling `host_log`.
         if let Some((entries, tombstones)) = loaded_summary {
             if entries > 0 || tombstones > 0 {
                 host_log(
@@ -417,38 +643,15 @@ impl PluginRuntime {
             );
         }
         if should_persist {
-            self.persist_quota_state_locked(true);
+            persist_quota_state_with(&self.quota_persist.io_mu, &self.quota_persist.advisor, true);
         }
     }
 
     pub(crate) fn persist_quota_state_if_dirty(&self, bypass_backoff: bool) {
-        let _io_guard = self
-            .quota_persist_mu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.persist_quota_state_locked(bypass_backoff);
-    }
-
-    fn persist_quota_state_locked(&self, bypass_backoff: bool) {
-        let now = Instant::now();
-        let now_wall = std::time::SystemTime::now();
-        let Some(snap) = self.with_advisor(|advisor| {
-            advisor.take_quota_persist_snapshot(now, now_wall, bypass_backoff)
-        }) else {
-            return;
-        };
-        let result = crate::quota::save_quota_state_file(&snap.path, &snap.payload, now_wall);
-        let err_msg = result.as_ref().err().cloned();
-        let finish_now = Instant::now();
-        let should_warn = self.with_advisor(|advisor| {
-            advisor.finish_quota_persist(snap.path_gen, snap.seq, finish_now, result)
-        });
-        if should_warn && let Some(msg) = err_msg {
-            host_log(
-                "warn",
-                &format!("{PLUGIN_NAME}: failed to save quota state file: {msg}"),
-                None,
-            );
+        if bypass_backoff {
+            self.flush_quota_state_sync();
+        } else {
+            persist_quota_state_with(&self.quota_persist.io_mu, &self.quota_persist.advisor, false);
         }
     }
 
@@ -536,21 +739,33 @@ impl PluginRuntime {
                 .map(|m| m.path.clone())
                 .collect()
         };
-        if auth_paths.is_empty() && cfg.cooldown_state_dir.is_empty() && has_host_api()
-            && let Ok(list) = crate::abi::host_call_json::<_, crate::abi::HostAuthListResponse>(
+        let mut list_failed = false;
+        if auth_paths.is_empty() && cfg.cooldown_state_dir.is_empty() && has_host_api() {
+            match crate::abi::host_call_json::<_, crate::abi::HostAuthListResponse>(
                 crate::abi::METHOD_HOST_AUTH_LIST,
                 &serde_json::json!({}),
-            )
-        {
-            auth_paths = list
-                .files
-                .into_iter()
-                .filter(|f| !f.path.trim().is_empty())
-                .map(|f| f.path)
-                .collect();
+            ) {
+                Ok(list) => {
+                    auth_paths = list
+                        .files
+                        .into_iter()
+                        .filter(|f| !f.path.trim().is_empty())
+                        .map(|f| f.path)
+                        .collect();
+                }
+                Err(_) => {
+                    list_failed = true;
+                }
+            }
         }
         if auth_paths.is_empty() && cfg.cooldown_state_dir.is_empty() {
-            // Host has not populated auth paths yet (backoff 15s via CdsSeedGuard::drop).
+            if !list_failed {
+                // Host has not populated auth paths yet (for example during `plugin.register`).
+                // Clear in-flight state without arming the 15s failure backoff so seeding runs
+                // immediately once `file_meta` populates.
+                seed_guard.done = true;
+                self.with_advisor(AdvisorState::mark_cds_seed_needed);
+            }
             return;
         }
         let dirs = crate::quota::discover_cds_dirs(&cfg.cooldown_state_dir, &auth_paths);
@@ -714,6 +929,7 @@ impl PluginRuntime {
     }
 
     pub fn reset_for_shutdown(&self) {
+        self.shutdown_quota_persist_worker();
         self.with_advisor(AdvisorState::reset);
         self.with_restore(SessionRestoreStore::reset_in_memory);
         self.thinking_catalog.reset();
@@ -795,6 +1011,14 @@ unsafe extern "C" fn plugin_call(
 
         let req_slice = if request.is_null() || request_len == 0 {
             &[]
+        } else if request_len > isize::MAX as usize
+            || (request as usize).checked_add(request_len).is_none()
+        {
+            let err =
+                err_envelope_bytes("invalid_request", "request buffer bounds overflow", Some(400));
+            // SAFETY: `response` is writable per CPA C ABI contract.
+            unsafe { write_buffer(response, &err) };
+            return 1;
         } else {
             // SAFETY: CPA host guarantees `request` points to `request_len` readable bytes.
             unsafe { std::slice::from_raw_parts(request, request_len) }
@@ -833,9 +1057,7 @@ unsafe extern "C" fn plugin_free(ptr: *mut c_void, len: usize) {
 
 unsafe extern "C" fn plugin_shutdown() {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let was_v2 = crate::abi::active_abi_version() == 2;
-        clear_host_api_v1_if_active();
-        if !was_v2
+        if unregister_host_api_v1()
             && let Some(rt) = RUNTIME.get()
         {
             rt.reset_for_shutdown();
@@ -855,7 +1077,7 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
                 Ok(v) => v,
                 Err(_) => {
                     return err_envelope_bytes(
-                        "invalid_config",
+                        "invalid_request",
                         "decode lifecycle request failed",
                         Some(400),
                     );
@@ -867,7 +1089,10 @@ pub fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -
             }
         }
 
-        METHOD_PLUGIN_QUIESCE => EMPTY_OK_ENVELOPE.to_vec(),
+        METHOD_PLUGIN_QUIESCE => {
+            rt.flush_quota_state_sync();
+            EMPTY_OK_ENVELOPE.to_vec()
+        }
 
         METHOD_PLUGIN_SHUTDOWN => {
             rt.reset_for_shutdown();

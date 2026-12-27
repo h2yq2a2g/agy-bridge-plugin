@@ -161,6 +161,9 @@ pub fn normalize_antigravity_request_raw(
     }
 
     // Canonicalize snake_case search keys to camelCase so CPA's executor & Google proto match natively.
+    // Convert only an empty legacy `googleSearchRetrieval: {}` to `googleSearch: {}` (matching
+    // `antigravity_executor.go` `hasAntigravityGoogleSearchTool` without dropping semantics);
+    // leave non-empty `googleSearchRetrieval` (e.g. `dynamicRetrievalConfig`) untouched.
     for tool in tools.iter_mut() {
         if let Some(tool_obj) = tool.as_object_mut() {
             if !tool_obj.contains_key("googleSearch")
@@ -172,6 +175,15 @@ pub fn normalize_antigravity_request_raw(
                 && let Some(val) = tool_obj.remove("google_search_retrieval")
             {
                 tool_obj.insert("googleSearchRetrieval".to_string(), val);
+            }
+            if !tool_obj.contains_key("googleSearch")
+                && tool_obj
+                    .get("googleSearchRetrieval")
+                    .and_then(Value::as_object)
+                    .is_some_and(serde_json::Map::is_empty)
+                && let Some(val) = tool_obj.remove("googleSearchRetrieval")
+            {
+                tool_obj.insert("googleSearch".to_string(), val);
             }
         }
     }

@@ -3,8 +3,10 @@
 //! By design, this plugin NEVER calls `host.auth.save` or mutates credential files on disk/in-memory.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use url::Url;
 
 use crate::PluginRuntime;
 use crate::abi::{
@@ -12,9 +14,10 @@ use crate::abi::{
     ManagementRoute, QueryMap,
 };
 use crate::advisor::is_antigravity_provider;
-use crate::config::{PLUGIN_NAME, PLUGIN_VERSION};
+use crate::config::{PLUGIN_NAME, PLUGIN_VERSION, PluginConfig};
 
 const ROUTE_STATUS: &str = "/agy-bridge/status";
+const REFRESH_MIN_COOLDOWN: Duration = Duration::from_secs(5);
 
 pub fn register_management() -> ManagementRegistrationResponse {
     ManagementRegistrationResponse {
@@ -83,11 +86,17 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
     let cfg = rt.config_snapshot();
     let negotiated_schema = rt.negotiated_schema();
 
-    let fresh_profiles = rt.refresh_isolation_profiles_for_status(force_refresh);
-    if force_refresh && cfg.inject_thinking_metadata {
+    let do_refresh = force_refresh
+        && rt.with_advisor(|advisor| {
+            advisor.try_claim_management_refresh(Instant::now(), REFRESH_MIN_COOLDOWN)
+        });
+    let refresh_throttled = force_refresh && !do_refresh;
+    let fresh_profiles = rt.refresh_isolation_profiles_for_status(do_refresh);
+    let refreshed = fresh_profiles.is_some();
+    if do_refresh && cfg.inject_thinking_metadata {
         let _ = rt.thinking_catalog().resolve_for_model_list(&cfg, true);
     }
-    if force_refresh {
+    if do_refresh {
         rt.load_quota_state_if_needed(true);
         rt.seed_quota_from_cds_if_needed(true);
         rt.persist_quota_state_if_dirty(true);
@@ -112,8 +121,9 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
         quota_snapshot,
         stats_by_id,
     ) = rt.with_advisor(|advisor| {
+        let now = Instant::now();
+        advisor.prune_stale(now);
         let profiles = fresh_profiles.unwrap_or_else(|| advisor.cached_isolation_profiles_cloned());
-        let now = std::time::Instant::now();
         let mut stats_by_id = HashMap::with_capacity(profiles.len());
         for p in &profiles {
             if let Some(s) = advisor.auth_stats.get(&p.id) {
@@ -263,10 +273,12 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "session_binding_advisor_active": !cfg.sticky_session_scheduler && effective_schema >= 14,
                 "session_binding_outcome_observer_active": !cfg.sticky_session_scheduler && effective_schema >= 15,
                 "session_binding_restorer_active": restorer_active,
+                "refreshed": refreshed,
+                "refresh_throttled": refresh_throttled,
                 "audit_source": "disk_json_metadata",
                 "audit_note": "Isolation audit reads on-disk auth JSON metadata via host.auth.get. Always restart CLIProxyAPI after bulk-editing proxy_url on disk so in-memory auth.ProxyURL matches.",
             },
-            "config": *cfg,
+            "config": redacted_config_json(&cfg),
             "thinking_catalog": thinking_catalog_status,
             "advisor": {
                 "advice_calls": advice_calls,
@@ -301,7 +313,7 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
                 "cds_dirs": quota_snapshot.cds_dirs,
                 "cds_last_error": quota_snapshot.cds_last_error,
                 "state_persist_enabled": quota_snapshot.state_persist_enabled,
-                "state_path": quota_snapshot.state_path,
+                "state_path_configured": quota_snapshot.state_path.is_some(),
                 "state_loaded": quota_snapshot.state_loaded,
                 "state_saves": quota_snapshot.state_saves,
                 "state_last_error": quota_snapshot.state_last_error,
@@ -323,20 +335,77 @@ fn handle_status(rt: &PluginRuntime, force_refresh: bool) -> ManagementResponse 
     )
 }
 
+fn redact_catalog_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.eq_ignore_ascii_case("disabled")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return "disabled".to_string();
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("redacted");
+            let _ = parsed.set_password(None);
+        }
+        let has_query = parsed.query().is_some_and(|q| !q.is_empty());
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let mut out = parsed.to_string();
+        if has_query {
+            out.push_str("?***");
+        }
+        return out;
+    }
+    "<redacted-path>".to_string()
+}
+
+fn redacted_config_json(cfg: &PluginConfig) -> Value {
+    json!({
+        "inject_thinking_metadata": cfg.inject_thinking_metadata,
+        "thinking_catalog_url": redact_catalog_url(&cfg.thinking_catalog_url),
+        "thinking_catalog_url_configured": !cfg.thinking_catalog_url.is_empty(),
+        "thinking_catalog_refresh_sec": cfg.thinking_catalog_refresh_sec,
+        "normalize_gemini_web_search": cfg.normalize_gemini_web_search,
+        "max_in_flight_per_auth": cfg.max_in_flight_per_auth,
+        "session_spread_window_sec": cfg.session_spread_window_sec,
+        "prefer_isolated_proxy_auths": cfg.prefer_isolated_proxy_auths,
+        "block_unproxied_antigravity_auths": cfg.block_unproxied_antigravity_auths,
+        "block_shared_proxy_antigravity_auths": cfg.block_shared_proxy_antigravity_auths,
+        "sticky_session_scheduler": cfg.sticky_session_scheduler,
+        "sticky_session_ttl_sec": cfg.sticky_session_ttl_sec,
+        "sticky_session_subagents": cfg.sticky_session_subagents,
+        "sticky_max_failover_hops": cfg.sticky_max_failover_hops,
+        "share_quota_bucket_cooldown": cfg.share_quota_bucket_cooldown,
+        "seed_quota_from_cds": cfg.seed_quota_from_cds,
+        "cooldown_state_dir_configured": !cfg.cooldown_state_dir.is_empty(),
+        "quota_state_path_configured": !cfg.quota_state_path.is_empty(),
+        "session_restore_state_path_configured": !cfg.session_restore_state_path.is_empty(),
+    })
+}
+
 fn json_response(status_code: i32, payload: &Value, pretty: bool) -> ManagementResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         "Content-Type".to_string(),
         vec!["application/json; charset=utf-8".to_string()],
     );
-    let body = if pretty {
+    let encoded = if pretty {
         serde_json::to_vec_pretty(payload)
     } else {
         serde_json::to_vec(payload)
-    }
-    .unwrap_or_else(|_| b"{}".to_vec());
+    };
+    let (final_status, body) = match encoded {
+        Ok(bytes) => (status_code, bytes),
+        Err(_) => (500, br#"{"error":"json_encode_failed"}"#.to_vec()),
+    };
     ManagementResponse {
-        status_code,
+        status_code: final_status,
         headers: Some(headers),
         body: Some(body),
     }

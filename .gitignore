@@ -8,3 +8,6 @@ Cargo.lock
 *.lib
 .DS_Store
 Thumbs.db
+agy-bridge-quota-state.json
+agy-bridge-restore-state.json
+*.tmp

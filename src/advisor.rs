@@ -210,6 +210,12 @@ struct IsolationCache {
     profiles_by_id: HashMap<String, AuthIsolationProfile>,
 }
 
+impl IsolationCache {
+    fn has_attempted_load(&self) -> bool {
+        self.refreshed_at.is_some() || self.last_failed_at.is_some()
+    }
+}
+
 fn generate_tie_break_seed() -> u64 {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u64(0x9E37_79B9_7F4A_7C15);
@@ -258,7 +264,9 @@ pub struct AdvisorState {
     pending_outcomes: HashMap<String, Vec<PendingOutcome>>,
     observe_binding_outcomes: bool,
     sticky_sessions: HashMap<String, StickySessionEntry>,
+    sticky_req_session: HashMap<String, (String, String, Instant)>,
     sticky_ttl: Duration,
+    last_management_refresh_at: Option<Instant>,
     quota_cooldowns: HashMap<String, HashMap<String, QuotaBucketEntry>>,
     quota_tombstones: HashMap<(String, String), SystemTime>,
     pub auth_stats: HashMap<String, AuthRuntimeStats>,
@@ -313,7 +321,9 @@ impl Default for AdvisorState {
             pending_outcomes: HashMap::new(),
             observe_binding_outcomes: true,
             sticky_sessions: HashMap::new(),
+            sticky_req_session: HashMap::new(),
             sticky_ttl: DEFAULT_STICKY_SESSION_TTL,
+            last_management_refresh_at: None,
             quota_cooldowns: HashMap::new(),
             quota_tombstones: HashMap::new(),
             auth_stats: HashMap::new(),
@@ -379,7 +389,23 @@ impl AdvisorState {
             self.pending_outcomes.clear();
         } else {
             self.sticky_sessions.clear();
+            self.sticky_req_session.clear();
         }
+    }
+
+    pub(crate) fn try_claim_management_refresh(
+        &mut self,
+        now: Instant,
+        cooldown: Duration,
+    ) -> bool {
+        if self
+            .last_management_refresh_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) < cooldown)
+        {
+            return false;
+        }
+        self.last_management_refresh_at = Some(now);
+        true
     }
 
     pub fn sync_quota_config(&mut self, cfg: &PluginConfig) {
@@ -453,6 +479,9 @@ impl AdvisorState {
             }
             return None;
         }
+        if force_reload_if_blocked && self.quota_state_load_blocked_write {
+            self.quota_state_path_gen = self.quota_state_path_gen.wrapping_add(1);
+        }
         Some((self.quota_state_path_gen, target))
     }
 
@@ -469,11 +498,11 @@ impl AdvisorState {
         if self.quota_state_path_gen != expected_gen {
             return (false, false);
         }
-        self.quota_state_loaded_path = Some(loaded_path);
         let had_live_before = self.has_live_quota_entries(now);
         let had_tombstones_before = !self.quota_tombstones.is_empty();
         match result {
             Ok(None) => {
+                self.quota_state_loaded_path = Some(loaded_path);
                 self.quota_state_load_blocked_write = false;
                 self.quota_state_last_save_failed_at = None;
                 self.last_quota_state_error = None;
@@ -484,6 +513,7 @@ impl AdvisorState {
                 (false, false)
             }
             Ok(Some(payload)) => {
+                self.quota_state_loaded_path = Some(loaded_path);
                 self.quota_state_load_blocked_write = false;
                 self.quota_state_last_save_failed_at = None;
                 self.last_quota_state_error = None;
@@ -733,9 +763,10 @@ impl AdvisorState {
             return None;
         }
         // Wait until plugin-owned quota state (including tombstones) has finished loading
-        // so stale `.cds` records can never resurrect cleared buckets.
+        // cleanly so stale `.cds` records can never resurrect cleared buckets.
         if self.quota_state_path.is_some()
-            && self.quota_state_loaded_path != self.quota_state_path
+            && (self.quota_state_loaded_path != self.quota_state_path
+                || self.quota_state_load_blocked_write)
         {
             return None;
         }
@@ -974,19 +1005,23 @@ impl AdvisorState {
                 if entry.reset_at <= now {
                     buckets.remove(bucket);
                 } else {
+                    let now_wall = SystemTime::now();
                     let fresh_by_wall = req_started_wall.map(|ts| ts >= entry.recorded_wall);
                     let fresh_by_mono = req_started_mono.map(|ts| ts >= entry.recorded_at);
                     // Only clear if the succeeding request actually started after this 429 was
                     // recorded (preventing an already in-flight request from wiping a fresh 429).
-                    let should_clear = match (fresh_by_wall, fresh_by_mono) {
+                    // Prefer monotonic proof so NTP clock steps cannot block recovery or let a
+                    // skewed future `requested_at` clear a live cooldown early.
+                    let should_clear = match (fresh_by_mono, fresh_by_wall) {
                         (Some(ok), _) => ok,
                         (None, Some(ok)) => ok,
                         (None, None) => true,
                     };
                     if should_clear {
                         let cw = req_started_wall
-                            .unwrap_or_else(SystemTime::now)
-                            .max(entry.recorded_wall);
+                            .unwrap_or(now_wall)
+                            .max(entry.recorded_wall)
+                            .min(now_wall);
                         buckets.remove(bucket);
                         self.total_quota_bucket_cleared =
                             self.total_quota_bucket_cleared.saturating_add(1);
@@ -1053,25 +1088,36 @@ impl AdvisorState {
             return None;
         }
         let auth_id = extract_selected_auth_id(req.metadata.as_ref())?;
-        let profile = self.isolation_cache.profiles_by_id.get(&auth_id)?;
-        if !is_antigravity_provider(&profile.provider)
-            || matches!(
-                profile.isolation_status.as_str(),
-                "read_error" | "uninspected"
-            )
-        {
-            return None;
-        }
-
-        let reason: &'static str = if cfg.block_unproxied_antigravity_auths && profile.proxy_invalid
-        {
-            "invalid_proxy"
-        } else if cfg.block_unproxied_antigravity_auths && !profile.has_proxy {
-            "missing_proxy"
-        } else if cfg.block_shared_proxy_antigravity_auths && profile.proxy_shared_count > 0 {
-            "shared_proxy"
-        } else {
-            return None;
+        let reason: &'static str = match self.isolation_cache.profiles_by_id.get(&auth_id) {
+            Some(profile) => {
+                if !is_antigravity_provider(&profile.provider) {
+                    return None;
+                }
+                match profile.isolation_status.as_str() {
+                    "read_error" => "read_error",
+                    "uninspected" => "uninspected",
+                    _ if cfg.block_unproxied_antigravity_auths && profile.proxy_invalid => {
+                        "invalid_proxy"
+                    }
+                    _ if cfg.block_unproxied_antigravity_auths && !profile.has_proxy => {
+                        "missing_proxy"
+                    }
+                    _ if cfg.block_shared_proxy_antigravity_auths
+                        && profile.proxy_shared_count > 0 =>
+                    {
+                        "shared_proxy"
+                    }
+                    _ => return None,
+                }
+            }
+            None => {
+                // Only fail closed once the cache has attempted at least one load; cold-cache
+                // callers refresh first via `refresh_isolation_cache_for_auth_id`.
+                if !self.isolation_cache.has_attempted_load() {
+                    return None;
+                }
+                "uncached_profile"
+            }
         };
 
         self.total_credentials_blocked = self.total_credentials_blocked.saturating_add(1);
@@ -1132,6 +1178,24 @@ impl AdvisorState {
             return;
         }
 
+        if !self.sticky_sessions.is_empty()
+            && let Some(sid) = extract_primary_sticky_session_from_headers(req.headers.as_ref())
+            && self.sticky_sessions.contains_key(&sid)
+        {
+            if !self.sticky_req_session.contains_key(&req.request_id)
+                && self.sticky_req_session.len() >= MAX_CORRELATION_ENTRIES
+            {
+                evict_oldest_entries(
+                    &mut self.sticky_req_session,
+                    MAX_CORRELATION_ENTRIES,
+                    |v| Some(v.2),
+                    |_| {},
+                );
+            }
+            self.sticky_req_session
+                .insert(req.request_id.clone(), (sid, auth_id.clone(), now));
+        }
+
         if let Some(existing) = self.active_requests.get_mut(&req.request_id) {
             existing.started_at = now;
             if existing.auth_id == auth_id {
@@ -1158,18 +1222,33 @@ impl AdvisorState {
 
     pub fn record_request_complete(&mut self, completion: &RequestCompletion) {
         let now = Instant::now();
+        self.prune_stale(now);
+        let completion_auth_id = extract_selected_auth_id_ref(completion.metadata.as_ref());
         if let (Some(sel_id), Some(auth_id)) = (
             extract_selection_id_from_metadata(completion.metadata.as_ref()),
-            extract_selected_auth_id(completion.metadata.as_ref()),
+            completion_auth_id,
         ) {
-            self.record_selection_auth(&sel_id, &auth_id, now);
+            self.record_selection_auth(&sel_id, auth_id, now);
         }
 
-        // Only decrement `in_flight` when this exact `request_id` was actively tracked.
+        // Only decrement `in_flight` when this exact `request_id` was actively tracked
+        // and (when provided) matches the completing credential's `selected_auth_id`.
         let tracked_auth = if !completion.request_id.is_empty() {
-            self.active_requests
-                .remove(&completion.request_id)
-                .map(|r| r.auth_id)
+            let matches_auth = match (
+                self.active_requests.get(&completion.request_id),
+                completion_auth_id,
+            ) {
+                (Some(active), Some(auth_id)) => active.auth_id == auth_id,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if matches_auth {
+                self.active_requests
+                    .remove(&completion.request_id)
+                    .map(|r| r.auth_id)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1206,6 +1285,11 @@ impl AdvisorState {
         let stats = self.auth_stats.entry(auth_id.to_string()).or_default();
         stats.total_requests = stats.total_requests.saturating_add(1);
         stats.touch(now);
+        let sticky_req = if !record.request_id.is_empty() {
+            self.sticky_req_session.remove(&record.request_id)
+        } else {
+            None
+        };
         let mut quota_changed = false;
         if record.failed {
             let (status, body) = match record.failure.as_ref() {
@@ -1262,25 +1346,42 @@ impl AdvisorState {
                     }
                 }
             }
-        } else if cfg.share_quota_bucket_cooldown
-            && is_ag_provider
-            && let Some(bucket) = antigravity_quota_bucket(&record.model)
-        {
-            let req_started_wall = parse_rfc3339_system_time(&record.requested_at);
-            let req_started_mono = if !record.request_id.is_empty() {
-                self.active_requests
-                    .get(&record.request_id)
-                    .map(|r| r.started_at)
-            } else {
-                None
-            };
-            quota_changed |= self.clear_quota_bucket_cooldown_if_fresh(
-                auth_id,
-                &bucket,
-                req_started_wall,
-                req_started_mono,
-                now,
-            );
+        } else {
+            if let Some((sid, req_auth, _)) = sticky_req
+                && req_auth == auth_id
+                && let Some(entry) = self.sticky_sessions.get_mut(&sid)
+            {
+                let canon_prov = canonical_provider(&record.provider);
+                let match_any_provider = record.provider.trim().is_empty();
+                for b in &mut entry.bindings {
+                    if b.auth_id == auth_id
+                        && (match_any_provider || b.provider == canon_prov)
+                        && b.failover_hops > 0
+                    {
+                        b.failover_hops = 0;
+                    }
+                }
+            }
+            if cfg.share_quota_bucket_cooldown
+                && is_ag_provider
+                && let Some(bucket) = antigravity_quota_bucket(&record.model)
+            {
+                let req_started_wall = parse_rfc3339_system_time(&record.requested_at);
+                let req_started_mono = if !record.request_id.is_empty() {
+                    self.active_requests
+                        .get(&record.request_id)
+                        .map(|r| r.started_at)
+                } else {
+                    None
+                };
+                quota_changed |= self.clear_quota_bucket_cooldown_if_fresh(
+                    auth_id,
+                    &bucket,
+                    req_started_wall,
+                    req_started_mono,
+                    now,
+                );
+            }
         }
         quota_changed
     }
@@ -2053,7 +2154,12 @@ impl AdvisorState {
             };
             let chosen_id = chosen.id.clone();
             let chosen_provider = canonical_provider(&chosen.provider);
-            let next_hops = failover_hops.saturating_add(1);
+            // Model-scoped passive quota bypass does not consume the session-wide failover hop budget.
+            let next_hops = if bound_quota_bypassed {
+                failover_hops
+            } else {
+                failover_hops.saturating_add(1)
+            };
             self.upsert_sticky_binding(
                 &sid,
                 &eligible_providers,
@@ -2230,15 +2336,16 @@ impl AdvisorState {
             return false;
         }
         let Some(profile) = self.isolation_cache.profiles_by_id.get(candidate.id.as_str()) else {
-            return false;
+            return self.isolation_cache.has_attempted_load();
         };
-        if !is_antigravity_provider(&profile.provider)
-            || matches!(
-                profile.isolation_status.as_str(),
-                "read_error" | "uninspected"
-            )
-        {
+        if !is_antigravity_provider(&profile.provider) {
             return false;
+        }
+        if matches!(
+            profile.isolation_status.as_str(),
+            "read_error" | "uninspected"
+        ) {
+            return true;
         }
         (cfg.block_unproxied_antigravity_auths && (profile.proxy_invalid || !profile.has_proxy))
             || (cfg.block_shared_proxy_antigravity_auths && profile.proxy_shared_count > 0)
@@ -2466,7 +2573,7 @@ impl AdvisorState {
             .max(self.max_seen_candidates.saturating_mul(2))
     }
 
-    fn prune_stale(&mut self, now: Instant) {
+    pub(crate) fn prune_stale(&mut self, now: Instant) {
         let due_by_time = self
             .last_pruned_at
             .map(|ts| now.saturating_duration_since(ts) >= PRUNE_INTERVAL)
@@ -2477,7 +2584,8 @@ impl AdvisorState {
             .len()
             .max(self.selection_to_auth.len())
             .max(self.pending_outcomes.len())
-            .max(self.sticky_sessions.len());
+            .max(self.sticky_sessions.len())
+            .max(self.sticky_req_session.len());
         let stats_cap = self.auth_stats_cap();
         let stats_watermark = self
             .stats_prune_watermark
@@ -2557,6 +2665,17 @@ impl AdvisorState {
             );
         }
 
+        self.sticky_req_session
+            .retain(|_, v| now.saturating_duration_since(v.2) < CORRELATION_TTL);
+        if self.sticky_req_session.len() > MAX_CORRELATION_ENTRIES {
+            evict_oldest_entries(
+                &mut self.sticky_req_session,
+                MAX_CORRELATION_ENTRIES,
+                |v| Some(v.2),
+                |_| {},
+            );
+        }
+
         self.isolation_cache
             .unknown_auth_checked_at
             .retain(|_, ts| now.saturating_duration_since(*ts) < UNKNOWN_AUTH_NEGATIVE_TTL);
@@ -2593,7 +2712,8 @@ impl AdvisorState {
             .len()
             .max(self.selection_to_auth.len())
             .max(self.pending_outcomes.len())
-            .max(self.sticky_sessions.len());
+            .max(self.sticky_sessions.len())
+            .max(self.sticky_req_session.len());
         self.prune_watermark = after_max
             .saturating_add(PRUNE_SIZE_THRESHOLD)
             .min(MAX_ACTIVE_REQUESTS.saturating_add(1));
@@ -2714,11 +2834,7 @@ fn bound_session_id(raw: &str) -> Option<String> {
     Some(format!("sha_fnv:{h:016x}:{}", trimmed.len()))
 }
 
-fn extract_sticky_session_ids(req: &SchedulerPickRequest) -> (Option<String>, Option<String>) {
-    let headers = req.options.as_ref().and_then(|o| o.headers.as_ref());
-    let metadata = req.options.as_ref().and_then(|o| o.metadata.as_ref());
-
-    let mut primary = None;
+fn extract_primary_sticky_session_from_headers(headers: Option<&HeaderMap>) -> Option<String> {
     for hdr in [
         "x-claude-code-session-id",
         "session-id",
@@ -2726,13 +2842,19 @@ fn extract_sticky_session_ids(req: &SchedulerPickRequest) -> (Option<String>, Op
         "x-session-id",
         "x-session-affinity",
         "x-conversation-id",
-        "x-client-request-id",
     ] {
         if let Some(val) = header_first(headers, hdr).and_then(bound_session_id) {
-            primary = Some(val);
-            break;
+            return Some(val);
         }
     }
+    None
+}
+
+fn extract_sticky_session_ids(req: &SchedulerPickRequest) -> (Option<String>, Option<String>) {
+    let headers = req.options.as_ref().and_then(|o| o.headers.as_ref());
+    let metadata = req.options.as_ref().and_then(|o| o.metadata.as_ref());
+
+    let mut primary = extract_primary_sticky_session_from_headers(headers);
     if primary.is_none()
         && let Some(map) = metadata
     {
@@ -2912,7 +3034,9 @@ where
             && (include_non_active || (!entry.disabled && is_antigravity_provider(&provider)));
 
         let (proxy_url, has_legacy_user_agent, read_error, uninspected) = if !should_inspect {
-            if let Some(cached) = meta_cache.get(&entry.auth_index) {
+            if (include_non_active || is_antigravity_provider(&provider))
+                && let Some(cached) = meta_cache.get(&entry.auth_index)
+            {
                 (
                     cached.proxy_url.clone(),
                     cached.has_legacy_user_agent,
@@ -2988,7 +3112,10 @@ where
             entry.name.clone()
         };
 
-        if !proxy_route_key.is_empty() && !entry.disabled {
+        if !proxy_route_key.is_empty()
+            && !entry.disabled
+            && (include_non_active || is_antigravity_provider(&provider))
+        {
             proxy_owners
                 .entry(proxy_route_key.clone())
                 .or_default()
@@ -3167,12 +3294,12 @@ fn parse_strict_proxy_url(raw: &str) -> Option<(Url, String, u16)> {
     {
         return None;
     }
+    // Match schemes case-sensitively lowercase only to align with CPA's `proxyutil.Parse`
+    // (uppercase schemes like `HTTP://` return ModeInvalid and fall back to the bare host IP).
     let has_exact_scheme_prefix = ["http://", "https://", "socks5://", "socks5h://"]
         .iter()
         .any(|prefix| {
-            trimmed
-                .get(..prefix.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            trimmed.starts_with(prefix)
                 && !trimmed.as_bytes().get(prefix.len()).is_some_and(|&b| b == b'/')
         });
     if !has_exact_scheme_prefix {
@@ -3192,9 +3319,7 @@ fn parse_strict_proxy_url(raw: &str) -> Option<(Url, String, u16)> {
         return None;
     }
     let scheme = parsed.scheme();
-    let effective_port = if scheme.eq_ignore_ascii_case("socks5")
-        || scheme.eq_ignore_ascii_case("socks5h")
-    {
+    let effective_port = if scheme == "socks5" || scheme == "socks5h" {
         parsed.port()?
     } else {
         parsed.port_or_known_default()?

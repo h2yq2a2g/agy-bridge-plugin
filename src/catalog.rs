@@ -1,22 +1,26 @@
 //! Gemini `/v1beta/models` catalog enrichment (`thinking`, `supportedThinkingLevels`,
-//! `defaultThinkingLevel`, and standard generation methods).
+//! `defaultThinkingLevel`, and CPA Home metadata backfill).
 //!
-//! Thinking-level metadata is sourced directly from CLIProxyAPI's official `models.json`
-//! (+ `devin_models.json`) catalog — fetched live via `host.http.do` with a 3-hour cache and
-//! backed by an embedded offline snapshot — and intersected conservatively across active
-//! provider routes discovered via `host.auth.models`. Budget-only thinking models (`min`/`max`)
-//! are converted into discrete levels using the exact same budget-clamping rules as CLIProxyAPI.
-//! Models absent from CPA's catalog or explicitly lacking thinking support never receive
-//! `supportedThinkingLevels`.
+//! Model metadata and thinking-level capabilities are sourced primarily from CLIProxyAPI's live
+//! `host.model.catalog` callback, backed by an embedded offline `models.json` (+ `devin_models.json`)
+//! snapshot — with zero outbound `host.http.do` fetches on `/v1beta/models` when
+//! `thinking_catalog_url` is left empty. Users who explicitly configure `thinking_catalog_url`
+//! (an `https://` URL on a public host or a canonical local `.json` file) get cached refreshes.
+//! Budget-only thinking models (`min`/`max`) are converted into discrete levels using the exact
+//! same budget-clamping rules as CLIProxyAPI. Models absent from CPA's catalog or explicitly
+//! lacking thinking support never receive `supportedThinkingLevels`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use url::{Host, Url};
 
 use crate::abi::{
     HeaderMap, HostAuthModelsRequest, HostAuthModelsResponse, HostHttpRequest,
@@ -30,15 +34,6 @@ const DEFAULT_METHODS: &[&str] = &["generateContent", "streamGenerateContent", "
 const EMBED_METHODS: &[&str] = &["embedContent"];
 
 const EMBEDDED_MODELS_SNAPSHOT: &str = include_str!("models_snapshot.json");
-
-const DEFAULT_MODELS_URLS: &[&str] = &[
-    "https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/models.json",
-    "https://models.router-for.me/models.json",
-];
-const DEFAULT_DEVIN_MODELS_URLS: &[&str] = &[
-    "https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/devin_models.json",
-    "https://models.router-for.me/devin_models.json",
-];
 
 const CATALOG_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 const CATALOG_COLD_WAIT: Duration = Duration::from_millis(2_500);
@@ -115,7 +110,79 @@ pub enum ThinkingLookup {
     Unknown,
 }
 
-type HostCatalogRecord = (Vec<String>, Option<Vec<String>>, bool);
+#[derive(Debug, Clone, Default)]
+struct HostCatalogMetadata {
+    display_name: Option<String>,
+    version: Option<String>,
+    description: Option<String>,
+    input_token_limit: Option<i64>,
+    output_token_limit: Option<i64>,
+    supported_generation_methods: Vec<String>,
+    supported_parameters: Vec<String>,
+    supported_input_modalities: Vec<String>,
+    supported_output_modalities: Vec<String>,
+    supports_web_search: bool,
+    supports_decisions: bool,
+}
+
+impl HostCatalogMetadata {
+    fn from_entry(entry: &HostModelCatalogEntry) -> Self {
+        let non_empty = |s: &str| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let clean_vec = |items: &[String]| -> Vec<String> {
+            items
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let input_token_limit = if entry.input_token_limit > 0 {
+            Some(entry.input_token_limit)
+        } else if entry.max_context_length > 0 {
+            Some(entry.max_context_length)
+        } else if entry.context_length > 0 {
+            Some(entry.context_length)
+        } else {
+            None
+        };
+        let output_token_limit = if entry.output_token_limit > 0 {
+            Some(entry.output_token_limit)
+        } else if entry.max_completion_tokens > 0 {
+            Some(entry.max_completion_tokens)
+        } else {
+            None
+        };
+        Self {
+            display_name: non_empty(&entry.display_name),
+            version: non_empty(&entry.version),
+            description: non_empty(&entry.description),
+            input_token_limit,
+            output_token_limit,
+            supported_generation_methods: clean_vec(&entry.supported_generation_methods),
+            supported_parameters: clean_vec(&entry.supported_parameters),
+            supported_input_modalities: clean_vec(&entry.supported_input_modalities),
+            supported_output_modalities: clean_vec(&entry.supported_output_modalities),
+            supports_web_search: entry.supports_web_search.unwrap_or(false),
+            supports_decisions: entry.supports_decisions.unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HostCatalogRecord {
+    providers: Vec<String>,
+    levels: Option<Vec<String>>,
+    supports_thinking: bool,
+    meta: HostCatalogMetadata,
+}
+
 pub type ProvidersByModelMap = HashMap<String, Vec<String>>;
 pub type ResolvedModelListCatalog = (
     Arc<ThinkingCatalog>,
@@ -125,8 +192,7 @@ pub type ResolvedModelListCatalog = (
 
 #[derive(Debug, Clone, Default)]
 pub struct HostCatalogSnapshot {
-    /// `model_id_lower -> (providers, Option<levels>, supports_thinking)` where `supports_thinking = true`
-    /// whenever CPA's registry declares `thinking != null` with levels/min/max/dynamic_allowed.
+    /// `model_id_lower -> Vec<HostCatalogRecord>` carrying thinking flags and full model metadata.
     by_model_id: HashMap<String, Vec<HostCatalogRecord>>,
     pub model_count: usize,
     pub thinking_count: usize,
@@ -154,7 +220,11 @@ impl HostCatalogSnapshot {
                         max: t.max,
                     };
                     let levels = resolve_thinking_levels(&spec);
-                    let supports = !levels.is_empty() || t.min > 0 || t.max > 0 || t.dynamic_allowed;
+                    let supports = !levels.is_empty()
+                        || t.min > 0
+                        || t.max > 0
+                        || t.dynamic_allowed
+                        || t.zero_allowed;
                     let lvls = if levels.is_empty() { None } else { Some(levels) };
                     (lvls, supports)
                 }
@@ -169,10 +239,13 @@ impl HostCatalogSnapshot {
                 .map(|p| p.trim().to_ascii_lowercase())
                 .filter(|p| !p.is_empty())
                 .collect();
-            by_model_id
-                .entry(id)
-                .or_default()
-                .push((providers, levels_opt, is_thinking));
+            let meta = HostCatalogMetadata::from_entry(entry);
+            by_model_id.entry(id).or_default().push(HostCatalogRecord {
+                providers,
+                levels: levels_opt,
+                supports_thinking: is_thinking,
+                meta,
+            });
         }
 
         Self {
@@ -199,19 +272,15 @@ impl HostCatalogSnapshot {
         let mut matched_any = false;
         let mut intersection: Option<Vec<String>> = None;
 
-        for (entry_providers, levels_opt, is_thinking) in entries {
-            if let Some(active) = active_providers
-                && !active.is_empty()
-                && !entry_providers.is_empty()
-                && !entry_providers.iter().any(|p| active.iter().any(|a| a == p))
-            {
+        for rec in entries {
+            if !record_matches_providers(&rec.providers, active_providers) {
                 continue;
             }
             matched_any = true;
-            if !*is_thinking {
+            if !rec.supports_thinking {
                 return ThinkingLookup::NoThinking;
             }
-            if let Some(levels) = levels_opt
+            if let Some(levels) = &rec.levels
                 && !levels.is_empty()
             {
                 intersection = Some(match intersection {
@@ -231,12 +300,80 @@ impl HostCatalogSnapshot {
         }
     }
 
+    fn lookup_metadata(
+        &self,
+        model_id: &str,
+        active_providers: Option<&[String]>,
+    ) -> Option<HostCatalogMetadata> {
+        let raw_clean = strip_models_prefix(model_id).trim().to_ascii_lowercase();
+        if raw_clean.is_empty() {
+            return None;
+        }
+        let entries = self.by_model_id.get(&raw_clean)?;
+        let mut matched_any = false;
+        let mut merged = HostCatalogMetadata {
+            supports_web_search: true,
+            supports_decisions: true,
+            ..HostCatalogMetadata::default()
+        };
+        for rec in entries {
+            if !record_matches_providers(&rec.providers, active_providers) {
+                continue;
+            }
+            matched_any = true;
+            if merged.display_name.is_none() {
+                merged.display_name = rec.meta.display_name.clone();
+            }
+            if merged.version.is_none() {
+                merged.version = rec.meta.version.clone();
+            }
+            if merged.description.is_none() {
+                merged.description = rec.meta.description.clone();
+            }
+            if merged.input_token_limit.is_none() {
+                merged.input_token_limit = rec.meta.input_token_limit;
+            }
+            if merged.output_token_limit.is_none() {
+                merged.output_token_limit = rec.meta.output_token_limit;
+            }
+            if merged.supported_generation_methods.is_empty() {
+                merged.supported_generation_methods =
+                    rec.meta.supported_generation_methods.clone();
+            }
+            if merged.supported_parameters.is_empty() {
+                merged.supported_parameters = rec.meta.supported_parameters.clone();
+            }
+            if merged.supported_input_modalities.is_empty() {
+                merged.supported_input_modalities = rec.meta.supported_input_modalities.clone();
+            }
+            if merged.supported_output_modalities.is_empty() {
+                merged.supported_output_modalities = rec.meta.supported_output_modalities.clone();
+            }
+            // Conservatively intersect boolean capability flags across matching providers.
+            merged.supports_web_search &= rec.meta.supports_web_search;
+            merged.supports_decisions &= rec.meta.supports_decisions;
+        }
+        if matched_any { Some(merged) } else { None }
+    }
+
     fn collect_thinking_bases(&self, out: &mut HashSet<String>) {
         for (id, entries) in &self.by_model_id {
-            if entries.iter().any(|(_, _, is_thinking)| *is_thinking) {
+            if entries.iter().any(|rec| rec.supports_thinking) {
                 out.insert(id.clone());
             }
         }
+    }
+}
+
+fn record_matches_providers(
+    entry_providers: &[String],
+    active_providers: Option<&[String]>,
+) -> bool {
+    match active_providers {
+        Some(active) if !active.is_empty() && !entry_providers.is_empty() => {
+            entry_providers.iter().any(|p| active.iter().any(|a| a == p))
+        }
+        _ => true,
     }
 }
 
@@ -470,9 +607,9 @@ impl ThinkingCatalog {
 
         // 2. Prefix-scoped lookup for explicit channel-prefixed IDs (e.g. `devin/swe-2-1`, `copilot/gpt-5.4`).
         if let (Some(prefix), Some(rest)) = (prefix_provider, unprefixed)
-            && let Some(resolved) = self.lookup_in_provider(rest, prefix)
+            && let Some(record) = self.lookup_in_provider(rest, prefix)
         {
-            return resolved;
+            return record_to_lookup(record);
         }
 
         // 3. Global fallback lookup (exact ID first, then unprefixed ID).
@@ -501,19 +638,18 @@ impl ThinkingCatalog {
             let found = self
                 .lookup_in_provider(full_id, provider)
                 .or_else(|| unprefixed.and_then(|rest| self.lookup_in_provider(rest, provider)));
-            let Some(lookup) = found else {
+            let Some(record) = found else {
                 continue;
             };
             matched_any = true;
-            match lookup {
-                ThinkingLookup::NoThinking => return Some(ThinkingLookup::NoThinking),
-                ThinkingLookup::WithLevels(levels) => {
+            match record {
+                Some(levels) if !levels.is_empty() => {
                     intersection = Some(match intersection {
-                        None => levels,
-                        Some(prev) => intersect_levels(&prev, &levels),
+                        None => levels.clone(),
+                        Some(prev) => intersect_levels(&prev, levels),
                     });
                 }
-                ThinkingLookup::BooleanTrue | ThinkingLookup::Unknown => {}
+                _ => return Some(ThinkingLookup::NoThinking),
             }
         }
 
@@ -526,12 +662,12 @@ impl ThinkingCatalog {
         }
     }
 
-    fn lookup_in_provider(&self, id: &str, provider: &str) -> Option<ThinkingLookup> {
+    fn lookup_in_provider(&self, id: &str, provider: &str) -> Option<&Option<Vec<String>>> {
         for &section in provider_to_sections(provider) {
             if let Some(entries) = self.by_section.get(section)
                 && let Some(record) = entries.get(id)
             {
-                return Some(record_to_lookup(record));
+                return Some(record);
             }
         }
         None
@@ -712,6 +848,7 @@ struct CatalogRefreshState {
     last_ok: Option<Instant>,
     last_attempt: Option<Instant>,
     last_error: Option<String>,
+    last_failed_source: Option<String>,
     config_source: String,
 }
 
@@ -730,12 +867,14 @@ impl Drop for CatalogRefreshGuard<'_> {
         if guard.generation == self.generation {
             let now = Instant::now();
             guard.last_attempt = Some(now);
-            guard.config_source = self.config_source.clone();
             if self.succeeded {
+                guard.config_source = self.config_source.clone();
                 guard.last_ok = Some(now);
                 guard.last_error = None;
+                guard.last_failed_source = None;
             } else if let Some(err) = self.error.take() {
                 guard.last_error = Some(err);
+                guard.last_failed_source = Some(self.config_source.clone());
             }
             guard.in_flight = false;
             self.condvar.notify_all();
@@ -804,6 +943,7 @@ impl ThinkingCatalogCache {
             guard.last_ok = None;
             guard.last_attempt = None;
             guard.last_error = None;
+            guard.last_failed_source = None;
             self.refresh.1.notify_all();
         }
         {
@@ -831,6 +971,7 @@ impl ThinkingCatalogCache {
             guard.last_ok = None;
             guard.last_attempt = None;
             guard.last_error = None;
+            guard.last_failed_source = None;
             guard.config_source.clear();
             self.refresh.1.notify_all();
         }
@@ -911,7 +1052,10 @@ impl ThinkingCatalogCache {
 
     fn maybe_refresh_catalog(&self, cfg: &PluginConfig, force_refresh: bool) {
         let source_cfg = cfg.thinking_catalog_url.trim();
-        if source_cfg.eq_ignore_ascii_case("disabled") {
+        // Default empty URL and explicit "disabled" rely solely on live `host.model.catalog`
+        // plus the embedded snapshot, avoiding blocking outbound `host.http.do` fetches on
+        // the `/v1beta/models` hot path.
+        if source_cfg.is_empty() || source_cfg.eq_ignore_ascii_case("disabled") {
             let needs_revert = self.snapshot().source() != "embedded";
             if needs_revert {
                 self.write_catalog(Arc::new(embedded_thinking_catalog().clone()));
@@ -920,18 +1064,25 @@ impl ThinkingCatalogCache {
             guard.config_source = source_cfg.to_string();
             guard.last_ok = None;
             guard.last_error = None;
+            guard.last_failed_source = None;
             return;
         }
         let is_local_file = is_local_catalog_path(source_cfg);
-        if !is_local_file && !has_host_api() {
+        let url_validation_err = if !is_local_file {
+            validate_remote_catalog_url(source_cfg).err()
+        } else {
+            None
+        };
+        if url_validation_err.is_none() && !is_local_file && !has_host_api() {
             return;
         }
 
-        let ttl = Duration::from_secs(cfg.thinking_catalog_refresh_sec.max(60));
+        let ttl = Duration::from_secs(cfg.thinking_catalog_refresh_sec.clamp(60, 86_400));
         let (lock, condvar) = &self.refresh;
         let start_gen = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let source_changed = guard.config_source != source_cfg;
+            let same_failed_source = guard.last_failed_source.as_deref() == Some(source_cfg);
             let fresh = !force_refresh
                 && !source_changed
                 && guard.last_ok.is_some_and(|t| t.elapsed() < ttl);
@@ -939,7 +1090,7 @@ impl ThinkingCatalogCache {
                 return;
             }
             let in_backoff = !force_refresh
-                && !source_changed
+                && (same_failed_source || !source_changed)
                 && guard
                     .last_attempt
                     .is_some_and(|t| t.elapsed() < CATALOG_FAILURE_BACKOFF);
@@ -978,7 +1129,9 @@ impl ThinkingCatalogCache {
             config_source: source_cfg.to_string(),
         };
 
-        let fetched = if is_local_file {
+        let fetched = if let Some(err) = url_validation_err {
+            Err(err)
+        } else if is_local_file {
             load_catalog_from_file(Path::new(source_cfg))
         } else {
             fetch_catalog_via_host_http(source_cfg)
@@ -1132,29 +1285,155 @@ fn build_providers_by_model(resp: &HostAuthModelsResponse) -> HashMap<String, Ve
     map
 }
 
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(mapped));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xffc0) == 0xfe80
+                || (first & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+pub(crate) fn validate_remote_catalog_url(raw: &str) -> Result<(), String> {
+    let parsed = Url::parse(raw).map_err(|e| format!("invalid thinking_catalog_url: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(
+            "thinking_catalog_url must use https:// (cleartext http:// and other schemes are disallowed)"
+                .to_string(),
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("thinking_catalog_url must not contain userinfo".to_string());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("thinking_catalog_url is missing host".to_string());
+    };
+    match host {
+        Host::Ipv4(v4) => {
+            if is_disallowed_ip(IpAddr::V4(v4)) {
+                return Err(format!("thinking_catalog_url host {v4} is disallowed"));
+            }
+        }
+        Host::Ipv6(v6) => {
+            if is_disallowed_ip(IpAddr::V6(v6)) {
+                return Err(format!("thinking_catalog_url host [{v6}] is disallowed"));
+            }
+        }
+        Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+            {
+                return Err(format!("thinking_catalog_url host {domain} is disallowed"));
+            }
+            if let Ok(ip) = lower.parse::<IpAddr>()
+                && is_disallowed_ip(ip)
+            {
+                return Err(format!("thinking_catalog_url host {domain} is disallowed"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_json_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+pub(crate) fn validate_catalog_url_syntax(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("disabled") {
+        return Ok(());
+    }
+    if trimmed.contains("://") {
+        return validate_remote_catalog_url(trimmed);
+    }
+    if !has_json_extension(Path::new(trimmed)) {
+        return Err("local thinking_catalog_url path must end with .json".to_string());
+    }
+    Ok(())
+}
+
 fn is_local_catalog_path(source: &str) -> bool {
-    let lower = source.to_ascii_lowercase();
-    !lower.is_empty() && !lower.starts_with("http://") && !lower.starts_with("https://")
+    !source.is_empty() && !source.contains("://")
+}
+
+fn read_validated_json_file(path: &Path) -> Result<(PathBuf, Vec<u8>), String> {
+    if !has_json_extension(path) {
+        return Err("local catalog path must end with .json".to_string());
+    }
+    let link_meta =
+        fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(format!(
+            "catalog path {} must be an existing regular non-symlink file",
+            path.display()
+        ));
+    }
+    let canon =
+        fs::canonicalize(path).map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
+    if !has_json_extension(&canon) {
+        return Err("canonical catalog path must end with .json".to_string());
+    }
+    let canon_meta =
+        fs::symlink_metadata(&canon).map_err(|e| format!("stat {}: {e}", canon.display()))?;
+    if canon_meta.file_type().is_symlink() || !canon_meta.file_type().is_file() {
+        return Err(format!(
+            "canonical catalog path {} must be a regular non-symlink file",
+            canon.display()
+        ));
+    }
+    if canon_meta.len() > MAX_CATALOG_BYTES as u64 {
+        return Err(format!("catalog file exceeded {MAX_CATALOG_BYTES} bytes"));
+    }
+    let file = fs::File::open(&canon).map_err(|e| format!("open {}: {e}", canon.display()))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_CATALOG_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", canon.display()))?;
+    if bytes.len() > MAX_CATALOG_BYTES {
+        return Err(format!("catalog file exceeded {MAX_CATALOG_BYTES} bytes"));
+    }
+    Ok((canon, bytes))
 }
 
 fn load_catalog_from_file(path: &Path) -> Result<ThinkingCatalog, String> {
-    let primary = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if primary.len() > MAX_CATALOG_BYTES {
-        return Err(format!("catalog file exceeded {MAX_CATALOG_BYTES} bytes"));
-    }
-    let devin = path
+    let (canon, primary) = read_validated_json_file(path)?;
+    let devin = canon
         .parent()
         .map(|dir| dir.join("devin_models.json"))
-        .and_then(|p| fs::read(p).ok())
-        .filter(|b| b.len() <= MAX_CATALOG_BYTES);
+        .and_then(|p| read_validated_json_file(&p).ok())
+        .filter(|(devin_canon, _)| devin_canon.parent() == canon.parent())
+        .map(|(_, bytes)| bytes);
     ThinkingCatalog::from_json_slices_with_embedded_devin_fallback(
         &primary,
         devin.as_deref(),
-        format!("file:{}", path.display()),
+        format!("file:{}", canon.display()),
     )
 }
 
 fn host_http_get(url: &str) -> Result<Vec<u8>, String> {
+    validate_remote_catalog_url(url)?;
     let mut headers: HeaderMap = BTreeMap::new();
     headers.insert("Accept".to_string(), vec!["application/json".to_string()]);
     let req = HostHttpRequest {
@@ -1176,39 +1455,11 @@ fn host_http_get(url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn fetch_catalog_via_host_http(custom_url: &str) -> Result<ThinkingCatalog, String> {
-    let primary_urls: Vec<&str> = if custom_url.is_empty() {
-        DEFAULT_MODELS_URLS.to_vec()
-    } else {
-        vec![custom_url]
-    };
-
-    let mut last_err = String::from("no catalog URL configured");
-    let mut primary_payload: Option<(Vec<u8>, String)> = None;
-    for url in primary_urls {
-        match host_http_get(url) {
-            Ok(bytes) => {
-                primary_payload = Some((bytes, url.to_string()));
-                break;
-            }
-            Err(err) => last_err = err,
-        }
-    }
-    let Some((primary_bytes, source_url)) = primary_payload else {
-        return Err(last_err);
-    };
-
-    let devin_bytes = if custom_url.is_empty() {
-        DEFAULT_DEVIN_MODELS_URLS
-            .iter()
-            .find_map(|url| host_http_get(url).ok())
-    } else {
-        None
-    };
-
+    let primary_bytes = host_http_get(custom_url)?;
     ThinkingCatalog::from_json_slices_with_embedded_devin_fallback(
         &primary_bytes,
-        devin_bytes.as_deref(),
-        source_url,
+        None,
+        custom_url.to_string(),
     )
 }
 
@@ -1389,6 +1640,144 @@ pub fn enrich_gemini_model_entry_with_catalog(
     )
 }
 
+fn needs_generation_methods_backfill(obj: &Map<String, Value>) -> bool {
+    obj.get("supportedGenerationMethods")
+        .and_then(Value::as_array)
+        .is_none_or(|arr| {
+            arr.is_empty()
+                || (arr.len() == 1
+                    && arr[0]
+                        .as_str()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("generateContent")))
+        })
+}
+
+fn backfill_from_host_metadata(
+    obj: &mut Map<String, Value>,
+    bare_id: &str,
+    meta: &HostCatalogMetadata,
+) -> bool {
+    let mut changed = false;
+
+    let display_empty = obj
+        .get("displayName")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty());
+    if display_empty && let Some(name) = &meta.display_name {
+        obj.insert("displayName".to_string(), Value::String(name.clone()));
+        changed = true;
+    }
+
+    let version_empty = obj
+        .get("version")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty());
+    if version_empty && let Some(version) = &meta.version {
+        obj.insert("version".to_string(), Value::String(version.clone()));
+        changed = true;
+    }
+
+    if let Some(desc) = &meta.description {
+        let current_desc = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let current_display = obj
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let is_stubbed = current_desc.is_empty()
+            || ((current_desc == bare_id
+                || (!current_display.is_empty() && current_desc == current_display))
+                && desc != current_desc);
+        if is_stubbed {
+            obj.insert("description".to_string(), Value::String(desc.clone()));
+            changed = true;
+        }
+    }
+
+    if obj
+        .get("inputTokenLimit")
+        .and_then(Value::as_i64)
+        .is_none_or(|v| v <= 0)
+        && let Some(limit) = meta.input_token_limit
+    {
+        obj.insert("inputTokenLimit".to_string(), json!(limit));
+        changed = true;
+    }
+
+    if obj
+        .get("outputTokenLimit")
+        .and_then(Value::as_i64)
+        .is_none_or(|v| v <= 0)
+        && let Some(limit) = meta.output_token_limit
+    {
+        obj.insert("outputTokenLimit".to_string(), json!(limit));
+        changed = true;
+    }
+
+    if !meta.supported_generation_methods.is_empty() && needs_generation_methods_backfill(obj) {
+        obj.insert(
+            "supportedGenerationMethods".to_string(),
+            json!(meta.supported_generation_methods),
+        );
+        changed = true;
+    }
+
+    if !meta.supported_input_modalities.is_empty()
+        && obj
+            .get("supportedInputModalities")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        obj.insert(
+            "supportedInputModalities".to_string(),
+            json!(meta.supported_input_modalities),
+        );
+        changed = true;
+    }
+
+    if !meta.supported_output_modalities.is_empty()
+        && obj
+            .get("supportedOutputModalities")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        obj.insert(
+            "supportedOutputModalities".to_string(),
+            json!(meta.supported_output_modalities),
+        );
+        changed = true;
+    }
+
+    if !meta.supported_parameters.is_empty()
+        && obj
+            .get("supportedParameters")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        obj.insert(
+            "supportedParameters".to_string(),
+            json!(meta.supported_parameters),
+        );
+        changed = true;
+    }
+
+    if meta.supports_web_search && obj.get("supports_web_search").is_none() {
+        obj.insert("supports_web_search".to_string(), Value::Bool(true));
+        changed = true;
+    }
+
+    if meta.supports_decisions && obj.get("supports_decisions").is_none() {
+        obj.insert("supports_decisions".to_string(), Value::Bool(true));
+        changed = true;
+    }
+
+    changed
+}
+
 pub fn enrich_gemini_model_entry_full(
     obj: &mut Map<String, Value>,
     inject_thinking: bool,
@@ -1417,6 +1806,20 @@ pub fn enrich_gemini_model_entry_full(
         changed = true;
     }
 
+    let lookup_key = normalize_lookup_id(bare_id);
+    let active_providers = providers_by_model
+        .and_then(|map| map.get(&lookup_key))
+        .map(Vec::as_slice);
+
+    // Backfill stripped/missing `/v1beta/models` metadata (especially CPA Home mode) from live
+    // `host.model.catalog` before applying generic method defaults.
+    if let Some(hc) = host_catalog.filter(|hc| !hc.is_empty())
+        && let Some(meta) = hc.lookup_metadata(bare_id, active_providers)
+        && backfill_from_host_metadata(obj, bare_id, &meta)
+    {
+        changed = true;
+    }
+
     let is_embedding = bare_id.to_ascii_lowercase().contains("embed");
     if is_embedding {
         let missing = obj
@@ -1430,24 +1833,12 @@ pub fn enrich_gemini_model_entry_full(
             );
             changed = true;
         }
-    } else {
-        let needs_methods = obj
-            .get("supportedGenerationMethods")
-            .and_then(Value::as_array)
-            .is_none_or(|arr| {
-                arr.is_empty()
-                    || (arr.len() == 1
-                        && arr[0]
-                            .as_str()
-                            .is_some_and(|m| m.eq_ignore_ascii_case("generateContent")))
-            });
-        if needs_methods {
-            obj.insert(
-                "supportedGenerationMethods".to_string(),
-                json!(DEFAULT_METHODS),
-            );
-            changed = true;
-        }
+    } else if needs_generation_methods_backfill(obj) {
+        obj.insert(
+            "supportedGenerationMethods".to_string(),
+            json!(DEFAULT_METHODS),
+        );
+        changed = true;
     }
 
     if inject_thinking {
@@ -1458,14 +1849,9 @@ pub fn enrich_gemini_model_entry_full(
             return changed;
         }
 
-        let lookup_key = normalize_lookup_id(bare_id);
-        let active_providers = providers_by_model
-            .and_then(|map| map.get(&lookup_key))
-            .map(Vec::as_slice);
-
-        // Tier 1: Live CPA registry (`host.model.catalog`), falling back to Tier 2 (base
-        // inheritance for effort/`-tiered` variants missing Thinking on their own registry entry)
-        // and Tier 3 (`models.json`) when host catalog has no thinking metadata.
+        // Tier 1: Live CPA registry (`host.model.catalog`). Explicit `NoThinking` from
+        // `host.model.catalog` is authoritative and is never overridden by base-model
+        // inheritance or stale `models.json`.
         let host_lookup = host_catalog
             .filter(|hc| !hc.is_empty())
             .map(|hc| hc.lookup(bare_id, active_providers))
@@ -1474,17 +1860,7 @@ pub fn enrich_gemini_model_entry_full(
         let effective = match host_lookup {
             ThinkingLookup::WithLevels(levels) => ThinkingLookup::WithLevels(levels),
             ThinkingLookup::BooleanTrue => ThinkingLookup::BooleanTrue,
-            ThinkingLookup::NoThinking => {
-                // Only inherit `thinking: true` from a confirmed base model for effort/`-tiered`
-                // variants (e.g. `gemini-helium-xhigh` inheriting from `gemini-helium`).
-                // Never override an authoritative host-catalog `NoThinking` on a standalone model
-                // with stale `models.json`.
-                if inherits_thinking_from_base(bare_id, thinking_bases) {
-                    ThinkingLookup::BooleanTrue
-                } else {
-                    ThinkingLookup::NoThinking
-                }
-            }
+            ThinkingLookup::NoThinking => ThinkingLookup::NoThinking,
             ThinkingLookup::Unknown => match catalog.lookup(bare_id, active_providers) {
                 ThinkingLookup::WithLevels(levels) => ThinkingLookup::WithLevels(levels),
                 ThinkingLookup::BooleanTrue => ThinkingLookup::BooleanTrue,

@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
@@ -25,7 +24,7 @@ use crate::abi::{
     SchedulerPickResponse, SessionBindingOutcomeEvent, SessionBindingRestoreEvent,
     SessionBindingRestoreLookupRequest, SessionBindingRestoreLookupResponse,
     SessionBindingRestoreReleaseEvent, StoredHostV2, UsageFailure, UsageRecord,
-    clear_host_api_v2_if_instance, install_host_api_v2,
+    is_plugin_instance_active_v2, register_host_api_v2, unregister_host_api_v2,
 };
 use crate::abi_v2_contract::{
     self as pb, HostMethod, PluginMethod, value::Kind,
@@ -71,7 +70,7 @@ pub struct CpaFrameV2 {
 
 pub type CpaReplyV2 = unsafe extern "system" fn(u64, *const CpaFrameV2) -> i32;
 pub type CpaCallV2 =
-    unsafe extern "system" fn(u64, u32, *const CpaFrameV2, CpaReplyV2, u64) -> i32;
+    unsafe extern "system" fn(u64, u32, *const CpaFrameV2, Option<CpaReplyV2>, u64) -> i32;
 pub type CpaShutdownV2 = unsafe extern "system" fn(u64);
 
 #[repr(C)]
@@ -94,11 +93,6 @@ pub struct CpaPluginV2 {
     pub shutdown: Option<CpaShutdownV2>,
 }
 
-static NEXT_PLUGIN_INSTANCE: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_HOST_INSTANCE: AtomicU64 = AtomicU64::new(0);
-static PLUGIN_INSTANCES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
 /// CLIProxyAPI C ABI v2 initialization entry point (preferred over ABI v1 on CPA v8.1.36+).
 ///
 /// # Safety
@@ -110,36 +104,34 @@ pub unsafe extern "system" fn cliproxy_plugin_init_v2(
     plugin: *mut CpaPluginV2,
 ) -> i32 {
     let res = catch_unwind(AssertUnwindSafe(|| {
-        if host.is_null() || plugin.is_null() {
+        if host.is_null() || plugin.is_null() || !host.is_aligned() || !plugin.is_aligned() {
             return 1;
         }
-        // SAFETY: Checked non-null; verify caller-reported sizes before reading full structs.
-        let h = unsafe { &*host };
-        let p_size = unsafe { (*plugin).size };
-        if h.version != CPA_ABI_V2
-            || (h.size as usize) < std::mem::size_of::<CpaHostV2>()
+        // SAFETY: Read caller-reported header fields via raw pointer projection before forming `&CpaHostV2`.
+        let h_version = unsafe { ptr::addr_of!((*host).version).read() };
+        let h_size = unsafe { ptr::addr_of!((*host).size).read() };
+        let p_size = unsafe { ptr::addr_of!((*plugin).size).read() };
+        if h_version != CPA_ABI_V2
+            || (h_size as usize) < std::mem::size_of::<CpaHostV2>()
             || (p_size as usize) < std::mem::size_of::<CpaPluginV2>()
-            || (h.features >> 32) != 0
-            || h.instance == 0
         {
+            return 1;
+        }
+        // SAFETY: Checked non-null, aligned, and caller-reported size covers `CpaHostV2`.
+        let h = unsafe { &*host };
+        if (h.features >> 32) != 0 || h.instance == 0 {
             return 1;
         }
         let Some(call_fn) = h.call else {
             return 1;
         };
-        install_host_api_v2(StoredHostV2 {
+        let plugin_instance = register_host_api_v2(StoredHostV2 {
             instance: h.instance,
             call: call_fn,
         });
-        ACTIVE_HOST_INSTANCE.store(h.instance, Ordering::Release);
         let _ = crate::runtime();
 
-        let plugin_instance = NEXT_PLUGIN_INSTANCE.fetch_add(1, Ordering::Relaxed);
-        PLUGIN_INSTANCES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(plugin_instance, h.instance);
-        // SAFETY: `plugin` was checked non-null and large enough above.
+        // SAFETY: `plugin` was checked non-null, aligned, and large enough above.
         unsafe {
             (*plugin).version = CPA_ABI_V2;
             (*plugin).size = std::mem::size_of::<CpaPluginV2>() as u32;
@@ -154,22 +146,24 @@ pub unsafe extern "system" fn cliproxy_plugin_init_v2(
 }
 
 unsafe extern "system" fn plugin_call_v2(
-    _instance: u64,
+    instance: u64,
     method: u32,
     input: *const CpaFrameV2,
-    reply: CpaReplyV2,
+    reply: Option<CpaReplyV2>,
     ticket: u64,
 ) -> i32 {
     let res = catch_unwind(AssertUnwindSafe(|| {
-        if input.is_null() {
+        if input.is_null() || !input.is_aligned() || !is_plugin_instance_active_v2(instance) {
             return 1;
         }
-        // SAFETY: Guaranteed valid for the synchronous duration of this call by CPA host.
+        // SAFETY: Read caller-reported `size` via raw pointer projection before forming `&CpaFrameV2`.
+        let frame_size = unsafe { ptr::addr_of!((*input).size).read() };
+        if (frame_size as usize) < std::mem::size_of::<CpaFrameV2>() {
+            return 1;
+        }
+        // SAFETY: Guaranteed non-null, aligned, and full-size for the synchronous duration of this call.
         let frame = unsafe { &*input };
-        if (frame.size as usize) < std::mem::size_of::<CpaFrameV2>()
-            || frame.flags != 0
-            || frame.kind != CPA_V2_REQUEST
-        {
+        if frame.flags != 0 || frame.kind != CPA_V2_REQUEST {
             return 1;
         }
         let meta_bytes = match unsafe { read_view(frame.metadata) } {
@@ -189,7 +183,10 @@ unsafe extern "system" fn plugin_call_v2(
             }
         };
 
-        let Some(pm) = PluginMethod::try_from(method as i32).ok() else {
+        let Some(pm) = i32::try_from(method)
+            .ok()
+            .and_then(|m| PluginMethod::try_from(m).ok())
+        else {
             return send_failure(
                 reply,
                 ticket,
@@ -199,6 +196,9 @@ unsafe extern "system" fn plugin_call_v2(
             );
         };
         if pm == PluginMethod::PPluginQuiesce {
+            if let Some(rt) = crate::runtime_if_initialized() {
+                rt.flush_quota_state_sync();
+            }
             return 0;
         }
 
@@ -233,22 +233,12 @@ unsafe extern "system" fn plugin_call_v2(
 
 unsafe extern "system" fn plugin_shutdown_v2(instance: u64) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let bound_host = PLUGIN_INSTANCES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&instance);
-        if let Some(host_inst) = bound_host {
-            // Only clear global host handle and reset runtime when the shutting-down instance
-            // is still the active one (avoids wiping a newer overlapping reload's live state).
-            if ACTIVE_HOST_INSTANCE
-                .compare_exchange(host_inst, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                clear_host_api_v2_if_instance(host_inst);
-                if let Some(rt) = crate::runtime_if_initialized() {
-                    rt.reset_for_shutdown();
-                }
-            }
+        // Only reset the shared runtime when the last active instance shuts down; shutting down
+        // a failed replacement instance restores the prior host transport without wiping state.
+        if unregister_host_api_v2(instance)
+            && let Some(rt) = crate::runtime_if_initialized()
+        {
+            rt.reset_for_shutdown();
         }
     }));
 }
@@ -288,10 +278,20 @@ pub fn dispatch_v2_message(
             } else {
                 METHOD_PLUGIN_RECONFIGURE
             };
-            let config_yaml = get_segment_bytes(r, frame, "config_yaml")
-                .map(<[u8]>::to_vec)
-                .unwrap_or_default();
-            let schema_version = get_u64(r, "schema_version").unwrap_or(0) as u32;
+            let config_yaml = match get_segment_field(r, frame, "config_yaml") {
+                SegmentField::Absent => Vec::new(),
+                SegmentField::Valid(bytes) => bytes.to_vec(),
+                SegmentField::Invalid => {
+                    return Err(V2Error::new(
+                        "invalid_request",
+                        "invalid config_yaml segment reference",
+                        Some(400),
+                    ));
+                }
+            };
+            let schema_version = u32::try_from(get_u64(r, "schema_version").unwrap_or(0)).map_err(
+                |_| V2Error::new("invalid_request", "schema_version out of range", Some(400)),
+            )?;
             let reg = rt
                 .handle_register(rpc_name, &config_yaml, schema_version)
                 .map_err(|msg| V2Error::new("invalid_config", msg, Some(400)))?;
@@ -300,7 +300,10 @@ pub fn dispatch_v2_message(
             Ok((json_object_to_message(&val)?, Vec::new()))
         }
 
-        PluginMethod::PPluginQuiesce => empty(),
+        PluginMethod::PPluginQuiesce => {
+            rt.flush_quota_state_sync();
+            empty()
+        }
 
         PluginMethod::PPluginShutdown => {
             rt.reset_for_shutdown();
@@ -317,7 +320,17 @@ pub fn dispatch_v2_message(
                 return empty();
             }
             let model = get_text(r, "Model").unwrap_or_default().to_string();
-            let body = get_segment_bytes(r, frame, "Body").unwrap_or(&[]);
+            let body = match get_segment_field(r, frame, "Body") {
+                SegmentField::Absent => &[],
+                SegmentField::Valid(bytes) => bytes,
+                SegmentField::Invalid => {
+                    return Err(V2Error::new(
+                        "invalid_request",
+                        "invalid Body segment reference",
+                        Some(400),
+                    ));
+                }
+            };
             match rt.handle_request_normalize(&from_format, &to_format, &model, body) {
                 Some(PayloadResponse { body: Some(out) }) if !out.is_empty() => {
                     Ok(single_segment_response("Body", out))
@@ -334,7 +347,13 @@ pub fn dispatch_v2_message(
                 metadata: get_json_object(r, frame, "Metadata"),
             };
             let resp = rt.handle_request_intercept_before(&req);
-            if resp.headers.is_none() && resp.clear_headers.is_empty() {
+            if resp.headers.is_none()
+                && resp.clear_headers.is_empty()
+                && !resp.terminate
+                && resp.status_code == 0
+                && resp.response_headers.is_none()
+                && resp.response_body.is_none()
+            {
                 empty()
             } else {
                 Ok(encode_request_intercept_response(resp))
@@ -364,15 +383,28 @@ pub fn dispatch_v2_message(
         }
 
         PluginMethod::PResponseInterceptAfter => {
-            let kind = get_text(r, "Kind").unwrap_or_default().to_string();
-            let source_format = get_text(r, "SourceFormat").unwrap_or_default().to_string();
+            let kind = get_text(r, "Kind").unwrap_or_default().trim().to_string();
+            let source_format = get_text(r, "SourceFormat")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             // Skip reading segment bytes completely for non-model-list or non-Gemini responses.
             let body_opt = if (!kind.is_empty() && !kind.eq_ignore_ascii_case("model_list"))
                 || (!source_format.is_empty() && !source_format.eq_ignore_ascii_case("gemini"))
             {
                 None
             } else {
-                get_segment_bytes(r, frame, "Body")
+                match get_segment_field(r, frame, "Body") {
+                    SegmentField::Absent => None,
+                    SegmentField::Valid(bytes) => Some(bytes),
+                    SegmentField::Invalid => {
+                        return Err(V2Error::new(
+                            "invalid_request",
+                            "invalid Body segment reference",
+                            Some(400),
+                        ));
+                    }
+                }
             };
             match body_opt.and_then(|b| rt.handle_response_intercept_after(&kind, &source_format, b))
             {
@@ -458,10 +490,23 @@ pub fn dispatch_v2_message(
         }
 
         PluginMethod::PUsageHandle => {
-            let failure = get_record(r, "Failure").map(|f| UsageFailure {
-                status_code: get_i64(Some(f), "StatusCode").unwrap_or(0) as i32,
-                body: get_text(Some(f), "Body").unwrap_or_default().to_string(),
-            });
+            let failure = match get_record(r, "Failure") {
+                Some(f) => {
+                    let status_code = i32::try_from(get_i64(Some(f), "StatusCode").unwrap_or(0))
+                        .map_err(|_| {
+                            V2Error::new(
+                                "invalid_request",
+                                "Failure.StatusCode out of range",
+                                Some(400),
+                            )
+                        })?;
+                    Some(UsageFailure {
+                        status_code,
+                        body: get_text(Some(f), "Body").unwrap_or_default().to_string(),
+                    })
+                }
+                None => None,
+            };
             let record = UsageRecord {
                 request_id: get_text(r, "RequestID").unwrap_or_default().to_string(),
                 selection_id: get_text(r, "SelectionID").unwrap_or_default().to_string(),
@@ -537,9 +582,19 @@ unsafe extern "system" fn capture_host_reply(ticket: u64, frame: *const CpaFrame
             return 1;
         }
         slot.used = true;
-        // SAFETY: CPA guarantees `frame` is valid during synchronous `reply`.
+        if frame.is_null() || !frame.is_aligned() {
+            slot.result = Some(Err("invalid ABI v2 host reply frame".to_string()));
+            return 1;
+        }
+        // SAFETY: Read caller-reported `size` via raw pointer projection before forming `&CpaFrameV2`.
+        let frame_size = unsafe { ptr::addr_of!((*frame).size).read() };
+        if (frame_size as usize) < std::mem::size_of::<CpaFrameV2>() {
+            slot.result = Some(Err("invalid ABI v2 host reply frame".to_string()));
+            return 1;
+        }
+        // SAFETY: CPA guarantees `frame` is non-null, aligned, and full-size during synchronous `reply`.
         let f = unsafe { &*frame };
-        if (f.size as usize) < std::mem::size_of::<CpaFrameV2>() || f.flags != 0 {
+        if f.flags != 0 {
             slot.result = Some(Err("invalid ABI v2 host reply frame".to_string()));
             return 1;
         }
@@ -570,34 +625,59 @@ unsafe extern "system" fn capture_host_reply(ticket: u64, frame: *const CpaFrame
         };
         if slot.raw_mode {
             let r = decoded.fields.as_ref();
-            let status = get_i64(r, "StatusCode").unwrap_or(0) as i32;
-            let body = get_segment_bytes(r, f, "Body")
-                .map(<[u8]>::to_vec)
-                .unwrap_or_default();
+            let status = match i32::try_from(get_i64(r, "StatusCode").unwrap_or(0)) {
+                Ok(v) => v,
+                Err(_) => {
+                    slot.result = Some(Err("host.http.do StatusCode out of range".to_string()));
+                    return 1;
+                }
+            };
+            let body = match get_segment_field(r, f, "Body") {
+                SegmentField::Absent => Vec::new(),
+                SegmentField::Valid(bytes) => bytes.to_vec(),
+                SegmentField::Invalid => {
+                    slot.result = Some(Err(
+                        "invalid host.http.do Body segment reference".to_string(),
+                    ));
+                    return 1;
+                }
+            };
             slot.raw_http = Some((status, body));
             slot.result = Some(Ok(Value::Null));
             return 0;
         }
-        let mut val = match decoded.fields.as_ref() {
-            Some(rec) => record_to_json(rec, f),
-            None => Value::Object(Map::new()),
-        };
         // CPA encodes `rpcHostAuthGetResponse.JSON` (`json.RawMessage` = `[]byte`) as a raw
-        // `Kind::Segment` in ABI v2. Parse it into structured JSON so `HostAuthGetResponse.json`
-        // matches ABI v1 (`Value::Object`) and proxy isolation checks never see a raw string.
-        if slot.parse_raw_json_field
-            && let Some(obj) = val.as_object_mut()
-            && let Some(raw_bytes) = get_segment_bytes(decoded.fields.as_ref(), f, "json")
-        {
-            match serde_json::from_slice::<Value>(raw_bytes) {
-                Ok(parsed) => {
-                    obj.insert("json".to_string(), parsed);
-                }
-                Err(e) => {
-                    slot.result = Some(Err(format!("decode host.auth.get raw json segment: {e}")));
+        // `Kind::Segment` in ABI v2. Validate and skip eager lossy UTF-8 decoding in `record_to_json`.
+        let raw_json_override = if slot.parse_raw_json_field {
+            match get_segment_field(decoded.fields.as_ref(), f, "json") {
+                SegmentField::Absent => None,
+                SegmentField::Invalid => {
+                    slot.result = Some(Err(
+                        "invalid host.auth.get json segment reference".to_string(),
+                    ));
                     return 1;
                 }
+                SegmentField::Valid(raw_bytes) => match serde_json::from_slice::<Value>(raw_bytes) {
+                    Ok(parsed) => Some(parsed),
+                    Err(e) => {
+                        slot.result =
+                            Some(Err(format!("decode host.auth.get raw json segment: {e}")));
+                        return 1;
+                    }
+                },
             }
+        } else {
+            None
+        };
+        let skip_field = raw_json_override.is_some().then_some("json");
+        let mut val = match decoded.fields.as_ref() {
+            Some(rec) => record_to_json_with_skip(rec, f, skip_field),
+            None => Value::Object(Map::new()),
+        };
+        if let Some(parsed) = raw_json_override
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("json".to_string(), parsed);
         }
         slot.result = Some(Ok(val));
         0
@@ -630,7 +710,15 @@ fn invoke_host_v2(
     };
     let ticket = (&mut captured as *mut CapturedReply) as usize as u64;
     // SAFETY: `host.call` was validated at init; `captured` stays alive for the synchronous call.
-    let rc = unsafe { (host.call)(host.instance, hm as u32, &frame, capture_host_reply, ticket) };
+    let rc = unsafe {
+        (host.call)(
+            host.instance,
+            hm as u32,
+            &frame,
+            Some(capture_host_reply),
+            ticket,
+        )
+    };
     if matches!(captured.result, Some(Err(_)))
         && let Some(Err(msg)) = captured.result.take()
     {
@@ -640,8 +728,15 @@ fn invoke_host_v2(
         return Err(format!("ABI v2 host call {} failed (rc={rc})", hm.as_str_name()));
     }
     if captured.result.is_none() {
-        // Void methods (e.g. `host.log`) are permitted to return 0 with no reply frame.
-        captured.result = Some(Ok(Value::Object(Map::new())));
+        if hm == HostMethod::HLog {
+            // Void method `host.log` is permitted to return 0 with no reply frame.
+            captured.result = Some(Ok(Value::Object(Map::new())));
+        } else {
+            return Err(format!(
+                "ABI v2 host call {} returned without reply",
+                hm.as_str_name()
+            ));
+        }
     }
     Ok(captured)
 }
@@ -704,14 +799,31 @@ unsafe fn read_view<'a>(view: CpaViewV2) -> Option<&'a [u8]> {
     Some(unsafe { std::slice::from_raw_parts(view.ptr, view.len as usize) })
 }
 
-fn send_success(reply: CpaReplyV2, ticket: u64, msg: &pb::Message, segments: &[Vec<u8>]) -> i32 {
+fn send_success(
+    reply: Option<CpaReplyV2>,
+    ticket: u64,
+    msg: &pb::Message,
+    segments: &[Vec<u8>],
+) -> i32 {
+    let Some(reply_fn) = reply else {
+        return 1;
+    };
+    let Ok(count) = u32::try_from(segments.len()) else {
+        return send_failure(
+            reply,
+            ticket,
+            "internal_error",
+            "too many ABI v2 segments",
+            Some(500),
+        );
+    };
     let meta = msg.encode_to_vec();
     let views: Vec<CpaViewV2> = segments.iter().map(|s| CpaViewV2::from_slice(s)).collect();
     let frame = CpaFrameV2 {
         size: std::mem::size_of::<CpaFrameV2>() as u32,
         kind: CPA_V2_RESULT,
         flags: 0,
-        count: views.len() as u32,
+        count,
         metadata: CpaViewV2::from_slice(&meta),
         segments: if views.is_empty() {
             ptr::null()
@@ -720,16 +832,19 @@ fn send_success(reply: CpaReplyV2, ticket: u64, msg: &pb::Message, segments: &[V
         },
     };
     // SAFETY: Valid synchronous reply invocation for current ticket.
-    unsafe { reply(ticket, &frame) }
+    unsafe { reply_fn(ticket, &frame) }
 }
 
 fn send_failure(
-    reply: CpaReplyV2,
+    reply: Option<CpaReplyV2>,
     ticket: u64,
     code: &str,
     message: &str,
     http_status: Option<i32>,
 ) -> i32 {
+    let Some(reply_fn) = reply else {
+        return 1;
+    };
     let fail = pb::Failure {
         code: code.to_string(),
         message: message.to_string(),
@@ -748,7 +863,7 @@ fn send_failure(
         segments: ptr::null(),
     };
     // SAFETY: Valid synchronous reply invocation for current ticket.
-    unsafe { reply(ticket, &frame) }
+    unsafe { reply_fn(ticket, &frame) }
 }
 
 fn single_segment_response(field_name: &str, bytes: Vec<u8>) -> (pb::Message, Vec<Vec<u8>>) {
@@ -803,8 +918,8 @@ fn encode_request_intercept_response(resp: RequestInterceptResponse) -> (pb::Mes
     }
     if let Some(body) = resp.response_body
         && !body.is_empty()
+        && let Ok(idx) = u32::try_from(segments.len())
     {
-        let idx = segments.len() as u32;
         let len = body.len() as u64;
         segments.push(body);
         fields.push(pb::Field {
@@ -972,25 +1087,51 @@ fn get_record<'a>(r: Option<&'a pb::Record>, name: &str) -> Option<&'a pb::Recor
     }
 }
 
-fn get_segment_bytes<'a>(
-    r: Option<&pb::Record>,
+enum SegmentField<'a> {
+    Absent,
+    Valid(&'a [u8]),
+    Invalid,
+}
+
+fn frame_segments_slice(frame: &CpaFrameV2) -> Option<&[CpaViewV2]> {
+    if frame.count == 0 {
+        return Some(&[]);
+    }
+    if frame.segments.is_null() || !frame.segments.is_aligned() {
+        return None;
+    }
+    let count = usize::try_from(frame.count).ok()?;
+    let total_bytes = count.checked_mul(std::mem::size_of::<CpaViewV2>())?;
+    if total_bytes > isize::MAX as usize {
+        return None;
+    }
+    let _ = (frame.segments as usize).checked_add(total_bytes)?;
+    // SAFETY: Verified non-null, aligned, non-overflowing, and `<= isize::MAX` bytes.
+    Some(unsafe { std::slice::from_raw_parts(frame.segments, count) })
+}
+
+fn read_segment_ref<'a>(frame: &'a CpaFrameV2, seg: &pb::SegmentRef) -> Option<&'a [u8]> {
+    let segments = frame_segments_slice(frame)?;
+    let view = *segments.get(usize::try_from(seg.index).ok()?)?;
+    let slice = unsafe { read_view(view) }?;
+    let start = usize::try_from(seg.offset).ok()?;
+    let end_u64 = seg.offset.checked_add(seg.length)?;
+    let end = usize::try_from(end_u64).ok()?;
+    slice.get(start..end)
+}
+
+fn get_segment_field<'a>(
+    r: Option<&'a pb::Record>,
     frame: &'a CpaFrameV2,
     name: &str,
-) -> Option<&'a [u8]> {
-    let Kind::Segment(seg) = get_field(r, name)? else {
-        return None;
-    };
-    if seg.index >= frame.count || frame.segments.is_null() {
-        return None;
+) -> SegmentField<'a> {
+    match get_field(r, name) {
+        Some(Kind::Segment(seg)) => match read_segment_ref(frame, seg) {
+            Some(bytes) => SegmentField::Valid(bytes),
+            None => SegmentField::Invalid,
+        },
+        _ => SegmentField::Absent,
     }
-    // SAFETY: Bounds checked against `frame.count` and non-null `frame.segments`.
-    let view = unsafe { *frame.segments.add(seg.index as usize) };
-    let slice = unsafe { read_view(view) }?;
-    let end = seg.offset.checked_add(seg.length)?;
-    if end > slice.len() as u64 {
-        return None;
-    }
-    Some(&slice[seg.offset as usize..end as usize])
 }
 
 fn get_string_list(r: Option<&pb::Record>, name: &str) -> Vec<String> {
@@ -1039,7 +1180,12 @@ fn get_candidates(r: Option<&pb::Record>, name: &str) -> Option<Vec<SchedulerAut
                 provider: get_text(Some(obj), "Provider")
                     .unwrap_or_default()
                     .to_string(),
-                priority: get_i64(Some(obj), "Priority").unwrap_or(0) as i32,
+                priority: i32::try_from(
+                    get_i64(Some(obj), "Priority")
+                        .unwrap_or(0)
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)),
+                )
+                .unwrap_or(0),
             });
         }
     }
@@ -1067,8 +1213,19 @@ fn get_json_object(
 }
 
 fn record_to_json(rec: &pb::Record, frame: &CpaFrameV2) -> Value {
+    record_to_json_with_skip(rec, frame, None)
+}
+
+fn record_to_json_with_skip(
+    rec: &pb::Record,
+    frame: &CpaFrameV2,
+    skip_field: Option<&str>,
+) -> Value {
     let mut map = Map::with_capacity(rec.fields.len());
     for field in &rec.fields {
+        if skip_field == Some(field.name.as_str()) {
+            continue;
+        }
         let val = value_to_json(&field.value, frame);
         map.insert(field.name.clone(), val);
     }
@@ -1085,20 +1242,10 @@ fn value_to_json(v: &pb::Value, frame: &CpaFrameV2) -> Value {
             .map(Value::Number)
             .unwrap_or(Value::Null),
         Some(Kind::Text(s)) => Value::String(s.clone()),
-        Some(Kind::Segment(seg)) => {
-            if seg.index < frame.count && !frame.segments.is_null() {
-                // SAFETY: Bounds checked against `frame.count`.
-                let view = unsafe { *frame.segments.add(seg.index as usize) };
-                if let Some(slice) = unsafe { read_view(view) }
-                    && let Some(end) = seg.offset.checked_add(seg.length)
-                    && end <= slice.len() as u64
-                {
-                    let bytes = &slice[seg.offset as usize..end as usize];
-                    return Value::String(String::from_utf8_lossy(bytes).into_owned());
-                }
-            }
-            Value::Null
-        }
+        Some(Kind::Segment(seg)) => match read_segment_ref(frame, seg) {
+            Some(bytes) => Value::String(String::from_utf8_lossy(bytes).into_owned()),
+            None => Value::Null,
+        },
         Some(Kind::Object(obj)) => record_to_json(obj, frame),
         Some(Kind::List(list)) => {
             Value::Array(list.values.iter().map(|item| value_to_json(item, frame)).collect())

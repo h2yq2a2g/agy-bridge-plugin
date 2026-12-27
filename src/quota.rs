@@ -595,6 +595,8 @@ struct CdsFileEnvelope {
     #[serde(default, deserialize_with = "null_as_default")]
     provider: String,
     #[serde(default, deserialize_with = "null_as_default")]
+    updated_at: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     records: Vec<CdsRecord>,
 }
 
@@ -734,7 +736,7 @@ fn is_shallow_system_root(path: &Path) -> bool {
     normal_count <= 1
 }
 
-fn is_reparse_or_symlink(meta: &fs::Metadata, ft: &fs::FileType) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata, ft: &fs::FileType) -> bool {
     if ft.is_symlink() {
         return true;
     }
@@ -944,14 +946,32 @@ pub fn parse_cds_bytes(bytes: &[u8], now_wall: SystemTime) -> Result<Vec<CdsSeed
             continue;
         }
 
+        // Skip records explicitly marked as not exceeded or whose `quota.next_recover_at` already expired.
+        if let Some(q) = rec.quota.as_ref() {
+            if !q.exceeded {
+                continue;
+            }
+            if !q.next_recover_at.trim().is_empty()
+                && parse_rfc3339_system_time(&q.next_recover_at).is_some_and(|ts| ts <= now_wall)
+            {
+                continue;
+            }
+        }
+
         let updated_ts = parse_rfc3339_system_time(&rec.updated_at).filter(|&ts| ts <= now_wall);
         let observed_ts =
             parse_rfc3339_system_time(&rec.last_observed_at).filter(|&ts| ts <= now_wall);
-        let recorded_wall = match (updated_ts, observed_ts) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => now_wall,
+        let env_updated_ts =
+            parse_rfc3339_system_time(&env.updated_at).filter(|&ts| ts <= now_wall);
+        // Never fall back missing/future timestamps to `now_wall`, which would resurrect expired
+        // cooldowns and bypass older clear tombstones.
+        let Some(recorded_wall) = (match (updated_ts, observed_ts) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => env_updated_ts,
+        }) else {
+            continue;
         };
 
         // Strictly trust explicit future quota recovery timestamps; never use `quota_reset_at`
@@ -1222,9 +1242,11 @@ pub fn parse_quota_state_bytes(
         let clamped_reset = now_wall
             .checked_add(remaining.min(MAX_QUOTA_COOLDOWN))
             .unwrap_or(raw_reset);
-        let recorded_wall = parse_rfc3339_system_time(&e.recorded_at)
-            .map(|ts| ts.min(now_wall))
-            .unwrap_or(now_wall);
+        let Some(recorded_wall) =
+            parse_rfc3339_system_time(&e.recorded_at).filter(|&ts| ts <= now_wall)
+        else {
+            continue;
+        };
         let key = (auth_id.to_string(), bucket.clone());
         if tombstones_by_key
             .get(&key)
@@ -1298,7 +1320,8 @@ pub fn save_quota_state_file(
         live_entries.truncate(MAX_QUOTA_STATE_ENTRIES);
     }
     let mut entries: Vec<QuotaStateFileEntry> = live_entries
-        .into_iter()
+        .iter()
+        .copied()
         .map(|e| QuotaStateFileEntry {
             auth_id: e.auth_id.clone(),
             bucket: e.bucket.clone(),
@@ -1319,7 +1342,8 @@ pub fn save_quota_state_file(
         fresh_tombstones.truncate(MAX_QUOTA_TOMBSTONES);
     }
     let mut tombstones: Vec<QuotaStateFileTombstone> = fresh_tombstones
-        .into_iter()
+        .iter()
+        .copied()
         .map(|(t, cw)| QuotaStateFileTombstone {
             auth_id: t.auth_id.clone(),
             bucket: t.bucket.clone(),
@@ -1337,28 +1361,54 @@ pub fn save_quota_state_file(
     })
     .map_err(|err| format!("encode quota state: {err}"))?;
     if encoded.len() > MAX_QUOTA_STATE_BYTES {
-        // Shrink tombstones first, then earliest-expiring entries, so saved files always stay loadable.
-        while encoded.len() > MAX_QUOTA_STATE_BYTES && !tombstones.is_empty() {
-            let keep = tombstones.len() / 2;
-            tombstones.truncate(keep);
+        // Shrink oldest tombstones first (keeping newest), then earliest-expiring entries using
+        // parsed `SystemTime` ordering (not lexicographical RFC3339 strings).
+        let mut tombstones_by_recency: Vec<QuotaStateFileTombstone> = {
+            let mut sorted = fresh_tombstones;
+            sorted.sort_by_key(|(_, cw)| std::cmp::Reverse(*cw));
+            sorted
+                .into_iter()
+                .map(|(t, cw)| QuotaStateFileTombstone {
+                    auth_id: t.auth_id.clone(),
+                    bucket: t.bucket.clone(),
+                    cleared_at: crate::restore::format_system_time_rfc3339(cw),
+                })
+                .collect()
+        };
+        while encoded.len() > MAX_QUOTA_STATE_BYTES && !tombstones_by_recency.is_empty() {
+            let keep = tombstones_by_recency.len() / 2;
+            tombstones_by_recency.truncate(keep);
             encoded = serde_json::to_vec(&QuotaStateFileEnvelopeRef {
                 version: QUOTA_STATE_VERSION,
                 updated_at: &updated_at,
                 entries: &entries,
-                tombstones: &tombstones,
+                tombstones: &tombstones_by_recency,
             })
             .map_err(|err| format!("encode quota state: {err}"))?;
         }
         if encoded.len() > MAX_QUOTA_STATE_BYTES {
-            let mut by_reset: Vec<QuotaStateFileEntry> = entries;
-            by_reset.sort_by(|a, b| b.reset_at.cmp(&a.reset_at));
-            while encoded.len() > MAX_QUOTA_STATE_BYTES && !by_reset.is_empty() {
-                let keep = by_reset.len() / 2;
-                by_reset.truncate(keep);
+            let mut entries_by_reset: Vec<QuotaStateFileEntry> = {
+                let mut sorted = live_entries;
+                sorted.sort_by_key(|e| std::cmp::Reverse(e.reset_wall));
+                sorted
+                    .into_iter()
+                    .map(|e| QuotaStateFileEntry {
+                        auth_id: e.auth_id.clone(),
+                        bucket: e.bucket.clone(),
+                        reset_at: crate::restore::format_system_time_rfc3339(e.reset_wall),
+                        recorded_at: crate::restore::format_system_time_rfc3339(
+                            e.recorded_wall.min(now_wall),
+                        ),
+                    })
+                    .collect()
+            };
+            while encoded.len() > MAX_QUOTA_STATE_BYTES && !entries_by_reset.is_empty() {
+                let keep = entries_by_reset.len() / 2;
+                entries_by_reset.truncate(keep);
                 encoded = serde_json::to_vec(&QuotaStateFileEnvelopeRef {
                     version: QUOTA_STATE_VERSION,
                     updated_at: &updated_at,
-                    entries: &by_reset,
+                    entries: &entries_by_reset,
                     tombstones: &[],
                 })
                 .map_err(|err| format!("encode quota state: {err}"))?;
@@ -1376,14 +1426,12 @@ pub fn save_quota_state_file(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(DEFAULT_QUOTA_STATE_FILENAME),
+    let tmp_name = bounded_tmp_file_name(
+        path,
+        DEFAULT_QUOTA_STATE_FILENAME,
         std::process::id(),
         nonce,
-        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     );
     let tmp_path = path.with_file_name(tmp_name);
 
@@ -1435,6 +1483,30 @@ pub fn save_quota_state_file(
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Builds a unique temp filename bounded below common 255-byte `NAME_MAX` limits.
+pub(crate) fn bounded_tmp_file_name(
+    path: &Path,
+    fallback: &str,
+    pid: u32,
+    nonce: u128,
+    seq: u64,
+) -> String {
+    let raw_base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    let suffix = format!(".tmp.{pid}.{nonce}.{seq}");
+    const MAX_TMP_FILENAME_BYTES: usize = 240;
+    let max_base_bytes = MAX_TMP_FILENAME_BYTES.saturating_sub(1 + suffix.len());
+    let mut end = raw_base.len().min(max_base_bytes);
+    while end > 0 && !raw_base.is_char_boundary(end) {
+        end -= 1;
+    }
+    let base = &raw_base[..end];
+    format!(".{base}{suffix}")
 }
 
 fn is_leap_year(y: i64) -> bool {

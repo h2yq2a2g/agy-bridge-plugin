@@ -3,29 +3,39 @@
 #
 # Quick profile guide:
 #   - Local / EasyCLIProxyAPI (no per-account proxy_url):
-#       Set `block_unproxied_antigravity_auths: false` (REQUIRED, or requests return HTTP 503!)
-#       and `sticky_session_scheduler: false`. EasyCLIProxyAPI defaults to
-#       `disable-cooling: true` / `save-cooldown-status: false`; flip them to `false` / `true`
-#       below if you want persistent 429 quota cooldowns.
+#       Set `block_unproxied_antigravity_auths: false` (REQUIRED, or requests return HTTP 503!),
+#       keep `sticky_session_scheduler: false` (the plugin's compiled default), and enable
+#       `routing.session-affinity: true` with `session-affinity-rebind-on: "quota"`.
+#       EasyCLIProxyAPI's desktop client defaults to `disable-cooling: true` /
+#       `save-cooldown-status: false` (CPA core defaults to `false` / `false`); set
+#       `disable-cooling: false` / `save-cooldown-status: true` for persistent 429 cooldowns.
 #   - Server / Multi-Account Fleet (dedicated per-account proxy_url):
-#       Use the defaults shown below (`block_unproxied_antigravity_auths: true`,
-#       `sticky_session_scheduler: true`, `routing.session-affinity: false`,
-#       `max-retry-credentials: 0`).
+#       Use the Server Fleet settings below (`block_unproxied_antigravity_auths: true`,
+#       `sticky_session_scheduler: true` -- note: compiled default is `false`,
+#       `routing.session-affinity: false`, `max-retry-credentials: 0`).
 
 # 1. Routing & retry setup
-#    Option A (Recommended for large account pools / 100s of Antigravity accounts):
+#    Option A (Server Fleet / large account pools, shown active below):
 #      Set `routing.session-affinity: false` + `max-retry-credentials: 0` (unlimited) here,
 #      and enable `sticky_session_scheduler: true` in `agy-bridge-plugin` below so sessions stay
-#      sticky while failing over indefinitely (Acc #1 -> #2 -> #3 -> ... -> #N) instead of stopping
-#      at CPA's hardcoded 1-failover Antigravity cap.
-#    Option B (Small pool using native CPA session affinity):
-#      Set `routing.session-affinity: true` + `session-affinity-rebind-on: "quota"` here,
+#      sticky while failing over across healthy accounts (Acc #1 -> #2 -> #3 -> ... -> #N).
+#      NOTE: When `routing.session-affinity` is `false`, CPA IGNORES both
+#      `session-affinity-ttl` and `session-affinity-subagents` (do not confuse them with
+#      the plugin's `sticky_session_ttl_sec` and `sticky_session_subagents`).
+#    Option B (Local / small pool using native CPA session affinity):
+#      Replace the routing.session-affinity block below with:
+#        session-affinity: true
+#        session-affinity-ttl: "90m"
+#        session-affinity-subagents: false
+#        session-affinity-rebind-on: "quota"
 #      and keep `sticky_session_scheduler: false` in the plugin (SessionBindingAdvisor mode).
 routing:
   strategy: weighted-round-robin
   session-affinity: false
-  session-affinity-ttl: "90m"
-  session-affinity-subagents: false
+  # Only used when session-affinity is true (ignored by CPA when false):
+  # session-affinity-ttl: "90m"
+  # session-affinity-subagents: false
+  # session-affinity-rebind-on: "quota"
   cooldown:
     disable-cooling: false
     save-cooldown-status: true
@@ -41,6 +51,8 @@ routing:
 oauth:
   providers:
     antigravity:
+      # Intentionally spoof the Windows Antigravity Hub client User-Agent even on Linux fleets
+      # so requests match CPA's Windows Hub fingerprint parity.
       user-agent-platform: windows/amd64
       # Keep proactive so /v1beta/models populates immediately on startup/reload.
       refresh-mode: proactive
@@ -53,7 +65,7 @@ oauth:
       strict-hub-envelope: true
       connection-pool:
         enabled: true
-        reuse-within-turn: true
+        # Note: `reuse-within-turn` is a silent NO-OP when `enabled: true` (CPA only applies it in short mode).
         share-with-probes: true
 
 # 3. Load agy-bridge-plugin (or install via CPA Plugin Store using store-sources below)
@@ -64,52 +76,54 @@ plugins:
     - "https://raw.githubusercontent.com/h2yq2a2g/agy-bridge-plugin/main/registry.json"
   configs:
     agy-bridge-plugin:
+      # --- Core / Quick Start ---
       enabled: true
 
       # Inject Google Gemini `thinking`, `supportedThinkingLevels`, `defaultThinkingLevel`,
-      # and missing generation methods into /v1beta/models using CPA's models.json catalog.
+      # and missing generation methods into /v1beta/models using CPA's live host.model.catalog
+      # and embedded snapshot.
       inject_thinking_metadata: true
-
-      # Optional custom URL or local path for CPA models.json (empty = official GitHub + mirror
-      # with embedded snapshot fallback; "disabled" = embedded snapshot only).
-      thinking_catalog_url: ""
-
-      # Cache refresh interval (seconds) for live models.json thinking metadata (default 10800 = 3h).
-      thinking_catalog_refresh_sec: 10800
 
       # Promote dedicated Gemini /v1beta/models Google Search requests to native Antigravity requestType=web_search.
       normalize_gemini_web_search: true
-
-      # Soft per-auth concurrency ceiling used when assigning new sessions or failing over.
-      max_in_flight_per_auth: 2
-
-      # Spread newly created sessions across distinct credentials within this window (seconds).
-      session_spread_window_sec: 120
-
-      # Prefer Antigravity credentials that have their own non-shared proxy_url route.
-      prefer_isolated_proxy_auths: true
 
       # Fail-closed outbound guard: reject Antigravity credentials with missing/invalid proxy_url
       # before CPA can fail open to bare host IP.
       # IMPORTANT: Set `false` for local / EasyCLIProxyAPI installs without per-account proxy_url.
       block_unproxied_antigravity_auths: true
 
-      # Optional stricter guard: also reject Antigravity credentials sharing a proxy route with another auth.
-      block_shared_proxy_antigravity_auths: false
-
+      # --- Fleet Scheduling & Proxy Guard ---
       # Full plugin-managed sticky session scheduler (capabilities.scheduler) with unlimited failover.
-      # Set true + CPA `routing.session-affinity: false` + `max-retry-credentials: 0` for large fleets.
+      # Compiled default is `false` (Native Advisor mode); this Server Fleet profile overrides it to `true`.
+      # Pair with CPA `routing.session-affinity: false` + `max-retry-credentials: 0` for large fleets.
       sticky_session_scheduler: true
 
-      # Sliding idle TTL (seconds) for sticky session bindings (default 5400 = 90m).
+      # Sliding idle TTL in seconds for sticky session bindings.
+      # Silent clamping: 0 -> 5400 (default 90m), otherwise 60..=86400.
       sticky_session_ttl_sec: 5400
 
       # false = spread subagents (X-Parent-Session-Id) across separate accounts; true = pin to parent account.
       sticky_session_subagents: false
 
       # Max cross-account failovers per sticky session before returning HTTP 429 (0 = unlimited).
+      # Silent clamping: 0..=1000.
       sticky_max_failover_hops: 0
 
+      # Soft per-auth concurrency ceiling used when assigning new sessions or failing over.
+      # Silent clamping: 0 -> 1, otherwise 1..=64 (compiled default: 2).
+      max_in_flight_per_auth: 2
+
+      # Spread newly created sessions across distinct credentials within this window (seconds).
+      # Silent clamping: 0 (disabled) or 10..=3600.
+      session_spread_window_sec: 120
+
+      # Prefer Antigravity credentials that have their own non-shared proxy_url route.
+      prefer_isolated_proxy_auths: true
+
+      # Optional stricter guard: also reject Antigravity credentials sharing a proxy route with another auth.
+      block_shared_proxy_antigravity_auths: false
+
+      # --- Quota Persistence & Advanced Overrides ---
       # Passively share Antigravity 429 QUOTA_EXHAUSTED cooldowns (and >= 5m RATE_LIMIT_EXCEEDED resets)
       # across model variants sharing the same quota bucket in RAM (zero extra probes to Google).
       share_quota_bucket_cooldown: true
@@ -122,11 +136,25 @@ plugins:
       cooldown_state_dir: ""
 
       # Optional JSON file path where agy-bridge-plugin persists shared quota-bucket cooldowns
-      # (plus clear tombstones) independently of CPA's .cds files, so cooldowns survive restarts
-      # even if CPA deletes .cds files. Empty = auto ./plugins/agy-bridge-quota-state.json under CPA;
-      # set "disabled" for RAM only.
+      # (plus clear tombstones) independently of CPA's .cds files.
+      # - "" (empty): auto-use ./plugins/agy-bridge-quota-state.json ONLY if `./plugins` exists
+      #   relative to CPA's current working directory (silently falls back to RAM-only if CPA starts
+      #   from another cwd or uses an absolute `plugins.dir`).
+      # - "disabled" / "none" / "off": RAM only.
       quota_state_path: ""
 
       # Optional JSON file path to persist Schema v16 native session-affinity restore hints across restarts
-      # (only active when sticky_session_scheduler is false; leave empty for in-memory only).
+      # (only active when sticky_session_scheduler is false).
+      # - "" (empty) or "disabled" / "none" / "off": RAM only (does not create a literal file).
       session_restore_state_path: ""
+
+      # Optional override for CPA models.json thinking metadata:
+      # - "" (empty, default): use live `host.model.catalog` + embedded snapshot with no blocking `host.http.do`.
+      # - custom `https://` URL: validated against private/loopback IPs before fetching.
+      # - local file path: must resolve to a canonical `.json` file.
+      # - "disabled": embedded snapshot only (still prefers live `host.model.catalog`).
+      thinking_catalog_url: ""
+
+      # Cache refresh interval (seconds) for custom thinking_catalog_url fetches.
+      # Silent clamping: 0 -> 10800 (default 3h), otherwise 60..=86400.
+      thinking_catalog_refresh_sec: 10800

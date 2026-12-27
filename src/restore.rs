@@ -18,10 +18,28 @@ use crate::abi::{
     SessionBindingRestoreLookupResponse, SessionBindingRestoreReleaseEvent,
 };
 use crate::config::PluginConfig;
-use crate::quota::parse_rfc3339_system_time;
+use crate::quota::{bounded_tmp_file_name, is_reparse_or_symlink, parse_rfc3339_system_time};
 
+const RESTORE_STATE_VERSION: u32 = 1;
 const MAX_RESTORE_ENTRIES: usize = 16_384;
 const MAX_ALIAS_KEYS_PER_ENTRY: usize = 16;
+const MAX_RESTORE_STATE_BYTES: usize = 8 * 1024 * 1024;
+
+fn resolve_restore_state_path(configured: &str) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("disabled")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn binding_is_live(entry: &PersistedBinding, now: SystemTime) -> bool {
+    parse_rfc3339_system_time(&entry.expires_at).is_some_and(|exp| exp > now)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedBinding {
@@ -55,6 +73,7 @@ struct PersistedStore {
 pub struct SessionRestoreStore {
     enabled: bool,
     state_path: Option<PathBuf>,
+    write_blocked: bool,
     max_sequence: u64,
     bindings: HashMap<String, PersistedBinding>,
     /// Tracks release sequences by key/auth so stale out-of-order commits cannot resurrect entries.
@@ -70,8 +89,8 @@ pub struct SessionRestoreStore {
 impl SessionRestoreStore {
     pub fn configure(&mut self, cfg: &PluginConfig, effective_schema: u32) {
         let next_enabled = !cfg.sticky_session_scheduler && effective_schema >= 16;
-        let next_path = if next_enabled && !cfg.session_restore_state_path.trim().is_empty() {
-            Some(PathBuf::from(cfg.session_restore_state_path.trim()))
+        let next_path = if next_enabled {
+            resolve_restore_state_path(&cfg.session_restore_state_path)
         } else {
             None
         };
@@ -85,6 +104,7 @@ impl SessionRestoreStore {
             self.released_seq_by_binding.clear();
             self.released_seq_by_session.clear();
             self.max_sequence = 0;
+            self.write_blocked = false;
             self.last_error = None;
             return;
         }
@@ -94,6 +114,7 @@ impl SessionRestoreStore {
             self.released_seq_by_binding.clear();
             self.released_seq_by_session.clear();
             self.max_sequence = 0;
+            self.write_blocked = self.state_path.is_some();
             if let Some(path) = self.state_path.clone() {
                 self.load_from_path(&path);
             }
@@ -108,6 +129,7 @@ impl SessionRestoreStore {
         self.max_sequence = 0;
         self.enabled = false;
         self.state_path = None;
+        self.write_blocked = false;
         self.last_error = None;
     }
 
@@ -148,10 +170,7 @@ impl SessionRestoreStore {
         }
 
         let now = parse_rfc3339_system_time(&req.now).unwrap_or_else(SystemTime::now);
-        if !entry.expires_at.is_empty()
-            && let Some(exp) = parse_rfc3339_system_time(&entry.expires_at)
-            && now >= exp
-        {
+        if !binding_is_live(entry, now) {
             return SessionBindingRestoreLookupResponse::default();
         }
         if req.affinity_ttl > 0 {
@@ -326,12 +345,18 @@ impl SessionRestoreStore {
                 }
             }
             for (bkey, existing) in &self.bindings {
+                if existing.sequence > seq {
+                    continue;
+                }
                 let matches_session = session_set.contains(existing.session_key.as_str())
                     || existing
                         .alias_session_keys
                         .iter()
                         .any(|a| session_set.contains(a.as_str()));
-                if matches_session || binding_set.contains(bkey.as_str()) {
+                let matches_auth = !auth_filter.is_empty()
+                    && existing.auth_id == auth_filter
+                    && !exclude_models.contains(&existing.model);
+                if matches_session || binding_set.contains(bkey.as_str()) || matches_auth {
                     let b_entry = self
                         .released_seq_by_binding
                         .entry(bkey.clone())
@@ -432,10 +457,7 @@ impl SessionRestoreStore {
 
     fn evict_expired_or_oldest(&mut self) {
         let now = SystemTime::now();
-        self.bindings.retain(|_, entry| {
-            entry.expires_at.is_empty()
-                || parse_rfc3339_system_time(&entry.expires_at).is_none_or(|exp| exp > now)
-        });
+        self.bindings.retain(|_, entry| binding_is_live(entry, now));
         if self.bindings.len() < MAX_RESTORE_ENTRIES {
             return;
         }
@@ -453,19 +475,63 @@ impl SessionRestoreStore {
     }
 
     fn load_from_path(&mut self, path: &Path) {
-        let raw = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.write_blocked = false;
                 self.last_error = None;
                 return;
             }
             Err(err) => {
+                self.write_blocked = true;
+                self.last_error = Some(format!("stat {}: {err}", path.display()));
+                return;
+            }
+        };
+        if is_reparse_or_symlink(&meta, &meta.file_type()) {
+            self.write_blocked = true;
+            self.last_error = Some(format!(
+                "refusing to read symlink/reparse restore state file {}",
+                path.display()
+            ));
+            return;
+        }
+        if !meta.is_file() {
+            self.write_blocked = true;
+            self.last_error = Some(format!(
+                "restore state path is not a regular file: {}",
+                path.display()
+            ));
+            return;
+        }
+        if meta.len() > MAX_RESTORE_STATE_BYTES as u64 {
+            self.write_blocked = true;
+            self.last_error = Some(format!(
+                "restore state file exceeds {MAX_RESTORE_STATE_BYTES} bytes: {}",
+                path.display()
+            ));
+            return;
+        }
+        let raw = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.write_blocked = true;
                 self.last_error = Some(format!("read {}: {err}", path.display()));
                 return;
             }
         };
         match serde_json::from_slice::<PersistedStore>(&raw) {
             Ok(store) => {
+                if store.version != RESTORE_STATE_VERSION {
+                    self.bindings.clear();
+                    self.write_blocked = true;
+                    self.last_error = Some(format!(
+                        "unsupported restore state version {} in {}",
+                        store.version,
+                        path.display()
+                    ));
+                    return;
+                }
                 let now = SystemTime::now();
                 // CPA's `sessionBindingRestoreSeq` restarts at 0 on every new host process.
                 // Zero out loaded sequences so post-restart updates and releases are never blocked
@@ -474,10 +540,7 @@ impl SessionRestoreStore {
                 let mut live: Vec<(String, PersistedBinding)> = store
                     .bindings
                     .into_iter()
-                    .filter(|(_, e)| {
-                        e.expires_at.is_empty()
-                            || parse_rfc3339_system_time(&e.expires_at).is_none_or(|exp| exp > now)
-                    })
+                    .filter(|(_, e)| binding_is_live(e, now))
                     .map(|(k, mut e)| {
                         e.sequence = 0;
                         (k, e)
@@ -490,10 +553,12 @@ impl SessionRestoreStore {
                     live.truncate(MAX_RESTORE_ENTRIES);
                 }
                 self.bindings = live.into_iter().collect();
+                self.write_blocked = false;
                 self.last_error = None;
             }
             Err(err) => {
                 self.bindings.clear();
+                self.write_blocked = true;
                 self.last_error = Some(format!("parse {}: {err}", path.display()));
             }
         }
@@ -503,6 +568,9 @@ impl SessionRestoreStore {
         let Some(ref path) = self.state_path else {
             return;
         };
+        if self.write_blocked {
+            return;
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && let Err(err) = fs::create_dir_all(parent)
@@ -511,7 +579,7 @@ impl SessionRestoreStore {
             return;
         }
         let store = PersistedStore {
-            version: 1,
+            version: RESTORE_STATE_VERSION,
             max_sequence: self.max_sequence,
             bindings: self.bindings.clone(),
         };
@@ -522,18 +590,67 @@ impl SessionRestoreStore {
                 return;
             }
         };
+        if encoded.len() > MAX_RESTORE_STATE_BYTES {
+            self.last_error = Some(format!(
+                "restore state payload exceeds {MAX_RESTORE_STATE_BYTES} bytes"
+            ));
+            return;
+        }
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let tmp_name = format!(
-            "{}.tmp.{}.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("session-restore.json"),
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_name = bounded_tmp_file_name(
+            path,
+            "session-restore.json",
             std::process::id(),
-            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            nonce,
+            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
         let tmp_path = path.with_file_name(tmp_name);
-        if let Err(err) = fs::write(&tmp_path, encoded) {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(&tmp_path) {
+            Ok(f) => f,
+            Err(err) => {
+                let msg = format!("create {}: {err}", tmp_path.display());
+                crate::abi::host_log(
+                    "warn",
+                    &format!("agy-bridge-plugin: session_restore {msg}"),
+                    None,
+                );
+                self.last_error = Some(msg);
+                return;
+            }
+        };
+        let write_res = (|| -> Result<(), std::io::Error> {
+            use std::io::Write;
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
             let msg = format!("write {}: {err}", tmp_path.display());
+            crate::abi::host_log("warn", &format!("agy-bridge-plugin: session_restore {msg}"), None);
+            self.last_error = Some(msg);
+            return;
+        }
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && is_reparse_or_symlink(&meta, &meta.file_type())
+        {
+            let _ = fs::remove_file(&tmp_path);
+            let msg = format!(
+                "refusing to replace symlink/reparse restore state file {}",
+                path.display()
+            );
             crate::abi::host_log("warn", &format!("agy-bridge-plugin: session_restore {msg}"), None);
             self.last_error = Some(msg);
             return;
@@ -544,6 +661,13 @@ impl SessionRestoreStore {
             crate::abi::host_log("warn", &format!("agy-bridge-plugin: session_restore {msg}"), None);
             self.last_error = Some(msg);
             return;
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
         }
         self.last_error = None;
     }

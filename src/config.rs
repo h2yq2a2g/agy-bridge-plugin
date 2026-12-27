@@ -18,13 +18,14 @@ pub struct PluginConfig {
     /// so `agy-bridge` discovers thinking models and discrete thinking levels accurately.
     pub inject_thinking_metadata: bool,
 
-    /// Optional custom URL or local file path for CLIProxyAPI's `models.json` catalog used
-    /// to resolve exact per-model `supportedThinkingLevels`. Leave empty to use CPA's official
-    /// GitHub and mirror URLs (with an embedded offline snapshot fallback), or set `"disabled"`
-    /// to use only the embedded snapshot without outbound HTTP fetches.
+    /// Optional custom HTTPS URL or local `.json` file path for CLIProxyAPI's `models.json` catalog
+    /// used to resolve exact per-model `supportedThinkingLevels`. Leave empty (default) to use live
+    /// `host.model.catalog` plus the embedded offline snapshot with zero outbound `host.http.do`
+    /// calls inside `/v1beta/models`, or set `"disabled"` to use only the embedded snapshot.
     pub thinking_catalog_url: String,
 
-    /// Cache refresh interval (in seconds) for live `models.json` thinking catalog fetches.
+    /// Cache refresh interval (in seconds) for an explicitly configured `thinking_catalog_url`
+    /// (default 10800 = 3h; `0` resets to 10800, otherwise clamped to `60..=86_400`).
     pub thinking_catalog_refresh_sec: u64,
 
     /// Promote dedicated Gemini `/v1beta/models` Google Search grounding requests (carrying
@@ -32,10 +33,12 @@ pub struct PluginConfig {
     /// Antigravity `requestType: "web_search"` via `request.normalize`.
     pub normalize_gemini_web_search: bool,
 
-    /// Soft concurrency ceiling per credential used by `SessionBindingAdvisor` for new sessions.
+    /// Soft concurrency ceiling per credential used by `SessionBindingAdvisor` for new sessions
+    /// (clamped to `1..=64`).
     pub max_in_flight_per_auth: usize,
 
-    /// Window (in seconds) during which newly created sessions prefer spreading across credentials.
+    /// Window (in seconds) during which newly created sessions prefer spreading across credentials
+    /// (`0` disables spread penalty; values `> 0` are clamped to `10..=3_600`).
     pub session_spread_window_sec: u64,
 
     /// Prefer credentials configured with a dedicated (non-shared) `proxy_url`.
@@ -56,7 +59,8 @@ pub struct PluginConfig {
     /// `routing.retry.max-retry-credentials: 0` (or 15-20) in CLIProxyAPI's config.yaml.
     pub sticky_session_scheduler: bool,
 
-    /// Sliding idle TTL (in seconds) for plugin-managed sticky session bindings (default 5400 = 90m).
+    /// Sliding idle TTL (in seconds) for plugin-managed sticky session bindings
+    /// (default 5400 = 90m; `0` resets to 5400, otherwise clamped to `60..=86_400`).
     pub sticky_session_ttl_sec: u64,
 
     /// Whether subagent requests carrying `X-Parent-Session-Id` inherit their parent session's
@@ -64,7 +68,7 @@ pub struct PluginConfig {
     pub sticky_session_subagents: bool,
 
     /// Maximum cross-account failover hops allowed per sticky session before returning HTTP 429.
-    /// `0` (default) means unlimited failover across all healthy accounts.
+    /// `0` (default) means unlimited failover across all healthy accounts (clamped to `0..=1_000`).
     pub sticky_max_failover_hops: usize,
 
     /// Passively share Antigravity HTTP 429 `QUOTA_EXHAUSTED` cooldowns (and long >= 5m
@@ -133,23 +137,32 @@ impl PluginConfig {
         let mut parsed: Self = serde_yaml::from_str::<Option<Self>>(trimmed)
             .map_err(|e| format!("parse config_yaml: {e}"))?
             .unwrap_or_default();
-        if parsed.max_in_flight_per_auth == 0 {
-            parsed.max_in_flight_per_auth = 1;
+        // Clamp numeric knobs into safe operational bounds:
+        // - max_in_flight_per_auth: 1..=64
+        // - session_spread_window_sec: 0 (disabled) or 10..=3_600
+        // - thinking_catalog_refresh_sec: 0 -> 10_800, else 60..=86_400
+        // - sticky_session_ttl_sec: 0 -> 5_400, else 60..=86_400
+        // - sticky_max_failover_hops: 0 (unlimited)..=1_000
+        parsed.max_in_flight_per_auth = parsed.max_in_flight_per_auth.clamp(1, 64);
+        if parsed.session_spread_window_sec > 0 {
+            parsed.session_spread_window_sec = parsed.session_spread_window_sec.clamp(10, 3_600);
         }
         parsed.thinking_catalog_url = parsed.thinking_catalog_url.trim().to_string();
+        crate::catalog::validate_catalog_url_syntax(&parsed.thinking_catalog_url)?;
         parsed.cooldown_state_dir = parsed.cooldown_state_dir.trim().to_string();
         parsed.quota_state_path = parsed.quota_state_path.trim().to_string();
         parsed.session_restore_state_path = parsed.session_restore_state_path.trim().to_string();
         if parsed.thinking_catalog_refresh_sec == 0 {
             parsed.thinking_catalog_refresh_sec = 10_800;
-        } else if parsed.thinking_catalog_refresh_sec < 60 {
-            parsed.thinking_catalog_refresh_sec = 60;
+        } else {
+            parsed.thinking_catalog_refresh_sec = parsed.thinking_catalog_refresh_sec.clamp(60, 86_400);
         }
         if parsed.sticky_session_ttl_sec == 0 {
             parsed.sticky_session_ttl_sec = 5_400;
-        } else if parsed.sticky_session_ttl_sec < 60 {
-            parsed.sticky_session_ttl_sec = 60;
+        } else {
+            parsed.sticky_session_ttl_sec = parsed.sticky_session_ttl_sec.clamp(60, 86_400);
         }
+        parsed.sticky_max_failover_hops = parsed.sticky_max_failover_hops.min(1_000);
         Ok(parsed)
     }
 }
@@ -182,21 +195,21 @@ pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRe
                     field_type: "boolean".to_string(),
                     default: Some(json!(true)),
                     enum_values: Vec::new(),
-                    description: "Inject Google Gemini `thinking`, `supportedThinkingLevels`, `defaultThinkingLevel`, and missing generation methods into /v1beta/models.".to_string(),
+                    description: "Inject Google Gemini thinking, supportedThinkingLevels, defaultThinkingLevel, and missing metadata into /v1beta/models.".to_string(),
                 },
                 ConfigField {
                     name: "thinking_catalog_url".to_string(),
                     field_type: "string".to_string(),
                     default: Some(json!("")),
                     enum_values: Vec::new(),
-                    description: "Optional custom URL or local path for CPA models.json (empty = official GitHub + mirror with embedded fallback; 'disabled' = embedded snapshot only).".to_string(),
+                    description: "Optional custom HTTPS URL or local .json path for CPA models.json (empty = live host.model.catalog + embedded snapshot with no remote HTTP fetch; disabled = embedded snapshot only).".to_string(),
                 },
                 ConfigField {
                     name: "thinking_catalog_refresh_sec".to_string(),
                     field_type: "integer".to_string(),
                     default: Some(json!(10_800)),
                     enum_values: Vec::new(),
-                    description: "Refresh cadence in seconds for live models.json thinking level metadata (default 10800 = 3h).".to_string(),
+                    description: "Refresh cadence in seconds for an explicitly configured thinking_catalog_url (default 10800 = 3h; clamped 60..86400).".to_string(),
                 },
                 ConfigField {
                     name: "normalize_gemini_web_search".to_string(),
@@ -210,14 +223,14 @@ pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRe
                     field_type: "integer".to_string(),
                     default: Some(json!(2)),
                     enum_values: Vec::new(),
-                    description: "Soft per-credential in-flight concurrency ceiling used when assigning new sessions or failing over.".to_string(),
+                    description: "Soft per-credential in-flight concurrency ceiling used when assigning new sessions or failing over (clamped 1..64).".to_string(),
                 },
                 ConfigField {
                     name: "session_spread_window_sec".to_string(),
                     field_type: "integer".to_string(),
                     default: Some(json!(120)),
                     enum_values: Vec::new(),
-                    description: "Seconds within which newly created sessions prefer spreading across distinct credentials.".to_string(),
+                    description: "Seconds within which newly created sessions prefer spreading across distinct credentials (0 = disabled; otherwise clamped 10..3600).".to_string(),
                 },
                 ConfigField {
                     name: "prefer_isolated_proxy_auths".to_string(),
@@ -252,21 +265,21 @@ pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRe
                     field_type: "integer".to_string(),
                     default: Some(json!(5_400)),
                     enum_values: Vec::new(),
-                    description: "Sliding idle TTL in seconds for sticky session bindings when sticky_session_scheduler is enabled (default 5400 = 90m).".to_string(),
+                    description: "Sliding idle TTL in seconds for sticky session bindings when sticky_session_scheduler is enabled (default 5400 = 90m; clamped 60..86400).".to_string(),
                 },
                 ConfigField {
                     name: "sticky_session_subagents".to_string(),
                     field_type: "boolean".to_string(),
                     default: Some(json!(false)),
                     enum_values: Vec::new(),
-                    description: "When sticky_session_scheduler is enabled, pin subagent sessions (X-Parent-Session-Id) to their parent's account instead of spreading across separate accounts.".to_string(),
+                    description: "When sticky_session_scheduler is enabled, pin subagent sessions (X-Parent-Session-Id) to their parent account instead of spreading across separate accounts.".to_string(),
                 },
                 ConfigField {
                     name: "sticky_max_failover_hops".to_string(),
                     field_type: "integer".to_string(),
                     default: Some(json!(0)),
                     enum_values: Vec::new(),
-                    description: "Max cross-account failovers per sticky session before returning HTTP 429 (0 = unlimited, keep failing over through all healthy accounts).".to_string(),
+                    description: "Max cross-account failovers per sticky session before returning HTTP 429 (0 = unlimited, clamped 0..1000).".to_string(),
                 },
                 ConfigField {
                     name: "share_quota_bucket_cooldown".to_string(),
@@ -294,14 +307,14 @@ pub fn build_registration(host_schema_version: u32, cfg: &PluginConfig) -> RpcRe
                     field_type: "string".to_string(),
                     default: Some(json!("")),
                     enum_values: Vec::new(),
-                    description: "Optional JSON file path where this plugin persists shared quota-bucket cooldowns independently of CPA .cds files (empty = auto ./plugins/agy-bridge-quota-state.json when running under CPA; 'disabled' = RAM only).".to_string(),
+                    description: "Optional JSON file path where this plugin persists shared quota-bucket cooldowns independently of CPA .cds files (empty = auto ./plugins/agy-bridge-quota-state.json when running under CPA; disabled = RAM only).".to_string(),
                 },
                 ConfigField {
                     name: "session_restore_state_path".to_string(),
                     field_type: "string".to_string(),
                     default: Some(json!("")),
                     enum_values: Vec::new(),
-                    description: "Optional JSON file path to persist Schema v16 native session-affinity restore hints across restarts (only active when sticky_session_scheduler is false; empty = RAM only).".to_string(),
+                    description: "Optional JSON file path to persist Schema v16 native session-affinity restore hints across restarts (only active when sticky_session_scheduler is false; empty or disabled = RAM only).".to_string(),
                 },
             ],
         },

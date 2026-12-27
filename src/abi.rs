@@ -96,7 +96,47 @@ enum StoredHostTransport {
     V2(StoredHostV2),
 }
 
-static HOST_API: RwLock<Option<StoredHostTransport>> = RwLock::new(None);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InstanceToken {
+    V1(u64),
+    V2 {
+        plugin_instance: u64,
+        host_instance: u64,
+    },
+}
+
+#[derive(Default)]
+struct HostRegistry {
+    active: Option<StoredHostTransport>,
+    instances: Vec<(InstanceToken, StoredHostTransport)>,
+    next_plugin_instance: u64,
+}
+
+impl HostRegistry {
+    fn sync_active(&mut self) {
+        self.active = self.instances.last().map(|(_, transport)| *transport);
+    }
+
+    fn upsert(&mut self, token: InstanceToken, transport: StoredHostTransport) {
+        self.instances.retain(|(existing, _)| *existing != token);
+        self.instances.push((token, transport));
+        self.sync_active();
+    }
+
+    fn remove_matching<F>(&mut self, predicate: F) -> (bool, bool)
+    where
+        F: Fn(InstanceToken) -> bool,
+    {
+        let before = self.instances.len();
+        self.instances.retain(|(token, _)| !predicate(*token));
+        let removed = self.instances.len() < before;
+        self.sync_active();
+        (removed, self.active.is_none())
+    }
+}
+
+static HOST_API: std::sync::LazyLock<RwLock<HostRegistry>> =
+    std::sync::LazyLock::new(|| RwLock::new(HostRegistry::default()));
 
 /// Stores the host callback table provided during `cliproxy_plugin_init`.
 ///
@@ -107,7 +147,10 @@ pub unsafe fn install_host_api(host: *const CliproxyHostApi) -> Result<(), &'sta
     let stored = if host.is_null() {
         None
     } else {
-        // SAFETY: Checked non-null above and guaranteed readable by CPA host during init.
+        if !host.is_aligned() {
+            return Err("misaligned host API pointer");
+        }
+        // SAFETY: Checked non-null and aligned above; guaranteed readable by CPA host during init.
         let api = unsafe { &*host };
         if api.abi_version != ABI_VERSION {
             return Err("unsupported host ABI version");
@@ -121,32 +164,85 @@ pub unsafe fn install_host_api(host: *const CliproxyHostApi) -> Result<(), &'sta
         })
     };
     let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
-    *guard = stored;
+    match stored {
+        Some(transport) => guard.upsert(InstanceToken::V1(0), transport),
+        None => {
+            let _ = guard.remove_matching(|tok| tok == InstanceToken::V1(0));
+        }
+    }
     Ok(())
+}
+
+/// Registers an ABI v2 host callback table under a unique plugin instance ID inside the single
+/// `HOST_API` lock so overlapping inits and failed-reload rollbacks cannot lose the prior handle.
+pub(crate) fn register_host_api_v2(host: StoredHostV2) -> u64 {
+    let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
+    guard.next_plugin_instance = guard.next_plugin_instance.checked_add(1).unwrap_or(1);
+    let plugin_instance = guard.next_plugin_instance;
+    guard.upsert(
+        InstanceToken::V2 {
+            plugin_instance,
+            host_instance: host.instance,
+        },
+        StoredHostTransport::V2(host),
+    );
+    plugin_instance
+}
+
+/// Returns `true` if `plugin_instance` is currently registered and active.
+pub(crate) fn is_plugin_instance_active_v2(plugin_instance: u64) -> bool {
+    let guard = HOST_API.read().unwrap_or_else(|e| e.into_inner());
+    guard.instances.iter().any(|(tok, _)| {
+        matches!(tok, InstanceToken::V2 { plugin_instance: id, .. } if *id == plugin_instance)
+    })
+}
+
+/// Unregisters an ABI v2 plugin instance, restoring the previous active host transport if one
+/// remains. Returns `true` only when this call removed the instance AND no active instance remains.
+pub(crate) fn unregister_host_api_v2(plugin_instance: u64) -> bool {
+    let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
+    let (removed, empty) = guard.remove_matching(
+        |tok| matches!(tok, InstanceToken::V2 { plugin_instance: id, .. } if id == plugin_instance),
+    );
+    removed && empty
+}
+
+/// Unregisters the ABI v1 host slot, restoring any remaining active transport.
+/// Returns `true` only when this call removed the v1 slot AND no active instance remains.
+pub(crate) fn unregister_host_api_v1() -> bool {
+    let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
+    let (removed, empty) = guard.remove_matching(|tok| tok == InstanceToken::V1(0));
+    removed && empty
 }
 
 /// Stores the ABI v2 host callback table provided during `cliproxy_plugin_init_v2`.
 pub fn install_host_api_v2(host: StoredHostV2) {
     let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(StoredHostTransport::V2(host));
+    guard.upsert(
+        InstanceToken::V2 {
+            plugin_instance: 0,
+            host_instance: host.instance,
+        },
+        StoredHostTransport::V2(host),
+    );
 }
 
 pub fn clear_host_api_v1_if_active() {
     let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
-    if matches!(*guard, Some(StoredHostTransport::V1(_))) {
-        *guard = None;
+    if matches!(guard.active, Some(StoredHostTransport::V1(_))) {
+        let _ = guard.remove_matching(|tok| matches!(tok, InstanceToken::V1(_)));
     }
 }
 
 pub fn clear_host_api_v2_if_instance(instance: u64) {
     let mut guard = HOST_API.write().unwrap_or_else(|e| e.into_inner());
-    if matches!(*guard, Some(StoredHostTransport::V2(v2)) if v2.instance == instance) {
-        *guard = None;
-    }
+    let _ = guard.remove_matching(
+        |tok| matches!(tok, InstanceToken::V2 { host_instance, .. } if host_instance == instance),
+    );
 }
 
 pub fn active_abi_version() -> u32 {
-    match *HOST_API.read().unwrap_or_else(|e| e.into_inner()) {
+    match HOST_API.read().unwrap_or_else(|e| e.into_inner()).active {
         Some(StoredHostTransport::V2(_)) => 2,
         Some(StoredHostTransport::V1(_)) => 1,
         None => 0,
@@ -157,6 +253,7 @@ pub fn has_host_api() -> bool {
     HOST_API
         .read()
         .unwrap_or_else(|e| e.into_inner())
+        .active
         .is_some()
 }
 
@@ -226,7 +323,10 @@ pub fn host_call_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     method: &str,
     request: &Req,
 ) -> Result<Resp, String> {
-    let transport = (*HOST_API.read().unwrap_or_else(|e| e.into_inner()))
+    let transport = HOST_API
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .active
         .ok_or_else(|| "host callback api unavailable".to_string())?;
 
     let api = match transport {
@@ -266,7 +366,12 @@ pub fn host_call_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     };
 
     let raw_bytes = if !buf_guard.ptr.is_null() && buf_guard.len > 0 {
-        // SAFETY: Host populated `out.ptr` with `out.len` valid bytes.
+        if buf_guard.len > isize::MAX as usize
+            || (buf_guard.ptr as usize).checked_add(buf_guard.len).is_none()
+        {
+            return Err(format!("host call {method} returned invalid buffer bounds"));
+        }
+        // SAFETY: Host populated `out.ptr` with `out.len` valid bytes within bounds.
         let slice = unsafe { std::slice::from_raw_parts(buf_guard.ptr, buf_guard.len) };
         slice.to_vec()
     } else {
@@ -288,13 +393,19 @@ pub fn host_call_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
             .unwrap_or_else(|| format!("host call {method} failed (rc={rc})"));
         return Err(msg);
     }
+    if rc != 0 {
+        return Err(format!("host call {method} failed (rc={rc})"));
+    }
     envelope
         .result
         .ok_or_else(|| format!("host call {method} missing result"))
 }
 
 pub fn host_http_do_raw(req: &HostHttpRequest<'_>) -> Result<(i32, Vec<u8>), String> {
-    let transport = (*HOST_API.read().unwrap_or_else(|e| e.into_inner()))
+    let transport = HOST_API
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .active
         .ok_or_else(|| "host callback api unavailable".to_string())?;
     if let StoredHostTransport::V2(v2) = transport {
         return crate::abi_v2::host_http_do_v2(v2, req);
@@ -915,6 +1026,34 @@ pub struct HostModelCatalogThinking {
 pub struct HostModelCatalogEntry {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub input_token_limit: i64,
+    #[serde(default)]
+    pub output_token_limit: i64,
+    #[serde(default)]
+    pub context_length: i64,
+    #[serde(default)]
+    pub max_context_length: i64,
+    #[serde(default)]
+    pub max_completion_tokens: i64,
+    #[serde(default)]
+    pub supported_generation_methods: Vec<String>,
+    #[serde(default)]
+    pub supported_parameters: Vec<String>,
+    #[serde(default)]
+    pub supported_input_modalities: Vec<String>,
+    #[serde(default)]
+    pub supported_output_modalities: Vec<String>,
+    #[serde(default)]
+    pub supports_web_search: Option<bool>,
+    #[serde(default)]
+    pub supports_decisions: Option<bool>,
     #[serde(default)]
     pub thinking: Option<HostModelCatalogThinking>,
     #[serde(default)]

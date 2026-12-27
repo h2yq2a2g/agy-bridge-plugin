@@ -16,7 +16,16 @@ use crate::advisor::{
 };
 use crate::catalog::{infer_thinking_support, rewrite_model_list_bytes};
 use crate::config::{PLUGIN_NAME, PluginConfig};
-use crate::{PluginRuntime, dispatch_with_runtime, looks_like_model_list};
+use crate::{PluginRuntime, looks_like_model_list};
+
+/// Serializes process-global C ABI host installation in tests while letting
+/// regular `dispatch_with_runtime` tests (including the 64-thread stress test) run concurrently.
+static GLOBAL_HOST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn dispatch_with_runtime(rt: &PluginRuntime, method: &str, request: &[u8]) -> Vec<u8> {
+    let _guard = GLOBAL_HOST_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    crate::dispatch_with_runtime(rt, method, request)
+}
 
 fn decode_envelope(raw: &[u8]) -> Value {
     serde_json::from_slice(raw).expect("valid rpc envelope json")
@@ -950,7 +959,7 @@ fn outbound_proxy_guard_blocks_missing_invalid_and_optional_shared_proxy() {
         ]);
     });
 
-    for bad_id in ["agy-missing", "agy-invalid"] {
+    for bad_id in ["agy-missing", "agy-invalid", "agy-read-err", "agy-uncached-new"] {
         let env = decode_envelope(&dispatch_with_runtime(
             &rt,
             METHOD_REQUEST_INTERCEPT_AFTER,
@@ -961,19 +970,17 @@ fn outbound_proxy_guard_blocks_missing_invalid_and_optional_shared_proxy() {
             }))
             .expect("encode"),
         ));
-        assert_eq!(env["ok"], true);
-        assert_eq!(env["result"]["Terminate"], true);
-        assert_eq!(env["result"]["TerminateScope"], "credential");
-        assert_eq!(env["result"]["StatusCode"], 503);
+        assert_eq!(env["ok"], true, "{bad_id}");
+        assert_eq!(env["result"]["Terminate"], true, "{bad_id}");
+        assert_eq!(env["result"]["TerminateScope"], "credential", "{bad_id}");
+        assert_eq!(env["result"]["StatusCode"], 503, "{bad_id}");
         assert!(rt.with_advisor(|a| !a.auth_stats.contains_key(bad_id)));
     }
-    assert_eq!(rt.with_advisor(|a| a.total_credentials_blocked), 2);
+    assert_eq!(rt.with_advisor(|a| a.total_credentials_blocked), 4);
 
     for (id, to_fmt) in [
         ("agy-isolated", "antigravity"),
         ("agy-shared", "antigravity"),
-        ("agy-read-err", "antigravity"),
-        ("agy-uncached-new", "antigravity"),
         ("codex-no-proxy", "codex"),
     ] {
         let env = decode_envelope(&dispatch_with_runtime(
@@ -2871,14 +2878,10 @@ fn quota_bucket_mixed_provider_bypass_and_advisor_mode_and_expiry() {
         &serde_json::to_vec(&reg).expect("encode"),
     );
     rt.with_advisor(|a| {
-        a.set_isolation_profiles_for_test(vec![make_profile(
-            "ag-1",
-            "antigravity",
-            true,
-            false,
-            0,
-            "isolated",
-        )]);
+        a.set_isolation_profiles_for_test(vec![
+            make_profile("ag-1", "antigravity", true, false, 0, "isolated"),
+            make_profile("ag-2", "antigravity", true, false, 0, "isolated"),
+        ]);
     });
 
     // Bind sticky session to `ag-1`.
@@ -3140,11 +3143,13 @@ fn dynamic_host_catalog_and_base_inheritance_fix_helium_and_future_models_withou
                 ..Default::default()
             }),
             providers: vec!["antigravity".to_string()],
+            ..Default::default()
         },
         HostModelCatalogEntry {
             id: "gemini-helium-xhigh".to_string(),
             thinking: None,
             providers: vec!["antigravity".to_string()],
+            ..Default::default()
         },
         HostModelCatalogEntry {
             id: "gemini-future-codename".to_string(),
@@ -3153,11 +3158,13 @@ fn dynamic_host_catalog_and_base_inheritance_fix_helium_and_future_models_withou
                 ..Default::default()
             }),
             providers: vec!["antigravity".to_string()],
+            ..Default::default()
         },
         HostModelCatalogEntry {
             id: "paper-volcano-eap".to_string(),
             thinking: None,
             providers: vec!["antigravity".to_string()],
+            ..Default::default()
         },
         HostModelCatalogEntry {
             id: "claude-brand-new-9".to_string(),
@@ -3166,6 +3173,7 @@ fn dynamic_host_catalog_and_base_inheritance_fix_helium_and_future_models_withou
                 ..Default::default()
             }),
             providers: vec!["claude".to_string()],
+            ..Default::default()
         },
     ]);
 
@@ -3207,7 +3215,8 @@ fn dynamic_host_catalog_and_base_inheritance_fix_helium_and_future_models_withou
         json!(["minimal", "low", "medium", "high", "xhigh"])
     );
     assert_eq!(models[0]["defaultThinkingLevel"], "medium");
-    assert_eq!(models[1]["thinking"], true);
+    // Explicit `thinking: None` in `host.model.catalog` stays `false` (no base-inheritance override).
+    assert_eq!(models[1]["thinking"], false);
     assert!(models[1].get("supportedThinkingLevels").is_none());
     assert_eq!(models[2]["thinking"], true);
     assert!(models[2].get("supportedThinkingLevels").is_none());
@@ -3534,11 +3543,14 @@ fn abi_v2_protobuf_segment_transport_and_go_time_codec_roundtrip() {
         _instance: u64,
         method: u32,
         _frame: *const CpaFrameV2,
-        reply: crate::abi_v2::CpaReplyV2,
+        reply: Option<crate::abi_v2::CpaReplyV2>,
         ticket: u64,
     ) -> i32 {
         use prost::Message as _;
         if method == crate::abi_v2_contract::HostMethod::HAuthGet as u32 {
+            let Some(reply_fn) = reply else {
+                return 1;
+            };
             let raw_json = br#"{"proxy_url":"socks5://u1:pw@1.2.3.4:1080","user_agent":""}"#;
             let views = [CpaViewV2::from_slice(raw_json)];
             let msg = pb::Message {
@@ -3573,7 +3585,7 @@ fn abi_v2_protobuf_segment_transport_and_go_time_codec_roundtrip() {
                 metadata: CpaViewV2::from_slice(&meta),
                 segments: views.as_ptr(),
             };
-            return unsafe { reply(ticket, &out_frame) };
+            return unsafe { reply_fn(ticket, &out_frame) };
         }
         1
     }
@@ -3614,6 +3626,7 @@ fn review_regressions_no_clobber_true_and_restart_sequence_reset() {
             id: "custom-thinker(none)".to_string(),
             thinking: None,
             providers: vec!["antigravity".to_string()],
+            ..Default::default()
         },
         HostModelCatalogEntry {
             id: "custom-thinker".to_string(),
@@ -3622,6 +3635,7 @@ fn review_regressions_no_clobber_true_and_restart_sequence_reset() {
                 ..Default::default()
             }),
             providers: vec!["antigravity".to_string()],
+            ..Default::default()
         },
     ]);
     let list = json!({
@@ -4081,6 +4095,7 @@ fn plugin_quota_state_file_survives_cds_wipe_tombstones_and_corruption() {
         }))
         .expect("encode"),
     );
+    rt1.flush_quota_state_sync();
     let st1 = read_status(&rt1);
     assert_eq!(st1["quota_buckets"]["state_persist_enabled"], true);
     assert!(st1["quota_buckets"]["state_saves"].as_u64().unwrap_or(0) >= 2);
@@ -4138,6 +4153,7 @@ fn plugin_quota_state_file_survives_cds_wipe_tombstones_and_corruption() {
         }))
         .expect("encode"),
     );
+    rt2.flush_quota_state_sync();
     let st2_after = read_status(&rt2);
     assert_eq!(st2_after["quota_buckets"]["active_exhausted_auths"], 1);
     let disk_after_clear = parse_quota_state_bytes(
@@ -4334,4 +4350,615 @@ fn plugin_quota_state_file_survives_cds_wipe_tombstones_and_corruption() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn c_abi_v1_and_v2_ffi_entrypoints_and_null_guards() {
+    let _host_guard = GLOBAL_HOST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    use std::cell::RefCell;
+    use std::ffi::{CString, c_char, c_void};
+
+    use prost::Message as _;
+
+    use crate::abi::{
+        ABI_VERSION, CliproxyBuffer, CliproxyHostApi, CliproxyPluginApi, METHOD_PLUGIN_QUIESCE,
+        active_abi_version,
+    };
+    use crate::abi_v2::{
+        CPA_ABI_V2, CPA_V2_FAILURE, CPA_V2_REQUEST, CPA_V2_RESULT, CpaFrameV2, CpaHostV2,
+        CpaPluginV2, CpaViewV2, cliproxy_plugin_init_v2,
+    };
+    use crate::abi_v2_contract::{self as pb, PluginMethod, value::Kind};
+    use crate::cliproxy_plugin_init;
+
+    thread_local! {
+        static LAST_V2_REPLY: RefCell<Option<(u32, Vec<u8>)>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn mock_v2_host_call(
+        _instance: u64,
+        _method: u32,
+        _frame: *const CpaFrameV2,
+        _reply: Option<crate::abi_v2::CpaReplyV2>,
+        _ticket: u64,
+    ) -> i32 {
+        1
+    }
+
+    unsafe extern "system" fn mock_v2_reply(_ticket: u64, frame: *const CpaFrameV2) -> i32 {
+        if frame.is_null() {
+            return 1;
+        }
+        // SAFETY: `plugin_call_v2` passes a valid frame pointer for the duration of the callback.
+        let f = unsafe { &*frame };
+        let meta = if f.metadata.ptr.is_null() || f.metadata.len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: `metadata` points to `metadata.len` readable bytes during this callback.
+            unsafe { std::slice::from_raw_parts(f.metadata.ptr, f.metadata.len as usize).to_vec() }
+        };
+        LAST_V2_REPLY.with(|slot| {
+            *slot.borrow_mut() = Some((f.kind, meta));
+        });
+        0
+    }
+
+    unsafe extern "C" fn mock_v1_host_call(
+        _ctx: *mut c_void,
+        _method: *const c_char,
+        _req: *const u8,
+        _req_len: usize,
+        _resp: *mut CliproxyBuffer,
+    ) -> i32 {
+        1
+    }
+
+    let make_empty_plugin_v2 = || CpaPluginV2 {
+        version: 0,
+        size: std::mem::size_of::<CpaPluginV2>() as u32,
+        features: 0,
+        instance: 0,
+        call: None,
+        shutdown: None,
+    };
+
+    // --- ABI v2 init null and validation guards ---
+    let mut plugin_v2 = make_empty_plugin_v2();
+    let valid_host_v2 = CpaHostV2 {
+        version: CPA_ABI_V2,
+        size: std::mem::size_of::<CpaHostV2>() as u32,
+        features: 0,
+        instance: 9_001,
+        call: Some(mock_v2_host_call),
+    };
+    assert_eq!(
+        unsafe { cliproxy_plugin_init_v2(std::ptr::null(), std::ptr::null_mut()) },
+        1
+    );
+    assert_eq!(
+        unsafe { cliproxy_plugin_init_v2(std::ptr::null(), &mut plugin_v2) },
+        1
+    );
+    assert_eq!(
+        unsafe { cliproxy_plugin_init_v2(&valid_host_v2, std::ptr::null_mut()) },
+        1
+    );
+    let bad_version_host = CpaHostV2 {
+        version: 1,
+        ..valid_host_v2
+    };
+    assert_eq!(
+        unsafe { cliproxy_plugin_init_v2(&bad_version_host, &mut plugin_v2) },
+        1
+    );
+    let mut tiny_plugin_v2 = CpaPluginV2 {
+        size: 4,
+        ..make_empty_plugin_v2()
+    };
+    assert_eq!(
+        unsafe { cliproxy_plugin_init_v2(&valid_host_v2, &mut tiny_plugin_v2) },
+        1
+    );
+    let zero_inst_host = CpaHostV2 {
+        instance: 0,
+        ..valid_host_v2
+    };
+    assert_eq!(
+        unsafe { cliproxy_plugin_init_v2(&zero_inst_host, &mut plugin_v2) },
+        1
+    );
+    let no_call_host = CpaHostV2 {
+        call: None,
+        ..valid_host_v2
+    };
+    assert_eq!(
+        unsafe { cliproxy_plugin_init_v2(&no_call_host, &mut plugin_v2) },
+        1
+    );
+
+    // Valid ABI v2 init and calls.
+    assert_eq!(
+        unsafe { cliproxy_plugin_init_v2(&valid_host_v2, &mut plugin_v2) },
+        0
+    );
+    assert_eq!(plugin_v2.version, CPA_ABI_V2);
+    assert_eq!(plugin_v2.size, std::mem::size_of::<CpaPluginV2>() as u32);
+    assert_ne!(plugin_v2.instance, 0);
+    assert_eq!(active_abi_version(), 2);
+
+    let v2_call = plugin_v2.call.expect("v2 call fn");
+    let v2_shutdown = plugin_v2.shutdown.expect("v2 shutdown fn");
+
+    assert_eq!(
+        unsafe {
+            v2_call(
+                plugin_v2.instance,
+                PluginMethod::PPluginQuiesce as u32,
+                std::ptr::null(),
+                Some(mock_v2_reply),
+                1,
+            )
+        },
+        1
+    );
+    let bad_size_frame = CpaFrameV2 {
+        size: 4,
+        kind: CPA_V2_REQUEST,
+        flags: 0,
+        count: 0,
+        metadata: CpaViewV2::from_slice(&[]),
+        segments: std::ptr::null(),
+    };
+    assert_eq!(
+        unsafe {
+            v2_call(
+                plugin_v2.instance,
+                PluginMethod::PPluginQuiesce as u32,
+                &bad_size_frame,
+                Some(mock_v2_reply),
+                2,
+            )
+        },
+        1
+    );
+    let bad_flags_frame = CpaFrameV2 {
+        size: std::mem::size_of::<CpaFrameV2>() as u32,
+        kind: CPA_V2_REQUEST,
+        flags: 1,
+        count: 0,
+        metadata: CpaViewV2::from_slice(&[]),
+        segments: std::ptr::null(),
+    };
+    assert_eq!(
+        unsafe {
+            v2_call(
+                plugin_v2.instance,
+                PluginMethod::PPluginQuiesce as u32,
+                &bad_flags_frame,
+                Some(mock_v2_reply),
+                3,
+            )
+        },
+        1
+    );
+    let bad_kind_frame = CpaFrameV2 {
+        size: std::mem::size_of::<CpaFrameV2>() as u32,
+        kind: CPA_V2_RESULT,
+        flags: 0,
+        count: 0,
+        metadata: CpaViewV2::from_slice(&[]),
+        segments: std::ptr::null(),
+    };
+    assert_eq!(
+        unsafe {
+            v2_call(
+                plugin_v2.instance,
+                PluginMethod::PPluginQuiesce as u32,
+                &bad_kind_frame,
+                Some(mock_v2_reply),
+                4,
+            )
+        },
+        1
+    );
+
+    // Invalid protobuf metadata returns a failure frame.
+    let bad_pb = [0xff_u8, 0xff_u8];
+    let bad_pb_frame = CpaFrameV2 {
+        size: std::mem::size_of::<CpaFrameV2>() as u32,
+        kind: CPA_V2_REQUEST,
+        flags: 0,
+        count: 0,
+        metadata: CpaViewV2::from_slice(&bad_pb),
+        segments: std::ptr::null(),
+    };
+    LAST_V2_REPLY.with(|slot| *slot.borrow_mut() = None);
+    let _ = unsafe {
+        v2_call(
+            plugin_v2.instance,
+            PluginMethod::PPluginQuiesce as u32,
+            &bad_pb_frame,
+            Some(mock_v2_reply),
+            5,
+        )
+    };
+    assert_eq!(
+        LAST_V2_REPLY.with(|slot| slot.borrow().as_ref().map(|(k, _)| *k)),
+        Some(CPA_V2_FAILURE)
+    );
+
+    // Unknown method returns a failure frame.
+    let empty_pb = pb::Message::default().encode_to_vec();
+    let empty_frame = CpaFrameV2 {
+        size: std::mem::size_of::<CpaFrameV2>() as u32,
+        kind: CPA_V2_REQUEST,
+        flags: 0,
+        count: 0,
+        metadata: CpaViewV2::from_slice(&empty_pb),
+        segments: std::ptr::null(),
+    };
+    LAST_V2_REPLY.with(|slot| *slot.borrow_mut() = None);
+    let _ = unsafe {
+        v2_call(
+            plugin_v2.instance,
+            999_999,
+            &empty_frame,
+            Some(mock_v2_reply),
+            6,
+        )
+    };
+    assert_eq!(
+        LAST_V2_REPLY.with(|slot| slot.borrow().as_ref().map(|(k, _)| *k)),
+        Some(CPA_V2_FAILURE)
+    );
+
+    // METHOD_PLUGIN_QUIESCE returns 0 cleanly.
+    assert_eq!(
+        unsafe {
+            v2_call(
+                plugin_v2.instance,
+                PluginMethod::PPluginQuiesce as u32,
+                &empty_frame,
+                Some(mock_v2_reply),
+                7,
+            )
+        },
+        0
+    );
+
+    // PPluginRegister succeeds across the extern "system" boundary.
+    let reg_yaml = b"quota_state_path: \"disabled\"\nsession_restore_state_path: \"disabled\"\n";
+    let reg_views = [CpaViewV2::from_slice(reg_yaml)];
+    let reg_meta = pb::Message {
+        fields: Some(pb::Record {
+            fields: vec![
+                pb::Field {
+                    name: "config_yaml".to_string(),
+                    value: pb::Value {
+                        kind: Some(Kind::Segment(pb::SegmentRef {
+                            index: 0,
+                            offset: 0,
+                            length: reg_yaml.len() as u64,
+                        })),
+                    },
+                },
+                pb::Field {
+                    name: "schema_version".to_string(),
+                    value: pb::Value {
+                        kind: Some(Kind::Unsigned(16)),
+                    },
+                },
+            ],
+        }),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let reg_frame = CpaFrameV2 {
+        size: std::mem::size_of::<CpaFrameV2>() as u32,
+        kind: CPA_V2_REQUEST,
+        flags: 0,
+        count: 1,
+        metadata: CpaViewV2::from_slice(&reg_meta),
+        segments: reg_views.as_ptr(),
+    };
+    LAST_V2_REPLY.with(|slot| *slot.borrow_mut() = None);
+    assert_eq!(
+        unsafe {
+            v2_call(
+                plugin_v2.instance,
+                PluginMethod::PPluginRegister as u32,
+                &reg_frame,
+                Some(mock_v2_reply),
+                8,
+            )
+        },
+        0
+    );
+    let (reply_kind, reply_meta) = LAST_V2_REPLY
+        .with(|slot| slot.borrow_mut().take())
+        .expect("v2 register reply");
+    assert_eq!(reply_kind, CPA_V2_RESULT);
+    let decoded_reg = pb::Message::decode(reply_meta.as_slice()).expect("decode v2 register");
+    assert!(decoded_reg.fields.is_some());
+
+    // Shutdown clears active ABI v2 handle cleanly and is idempotent.
+    unsafe { v2_shutdown(plugin_v2.instance) };
+    assert_eq!(active_abi_version(), 0);
+    unsafe { v2_shutdown(plugin_v2.instance) };
+    assert_eq!(active_abi_version(), 0);
+
+    // --- ABI v1 init, call, free_buffer, shutdown, and null guards ---
+    let mut plugin_v1 = CliproxyPluginApi {
+        abi_version: 0,
+        call: None,
+        free_buffer: None,
+        shutdown: None,
+    };
+    assert_eq!(
+        unsafe { cliproxy_plugin_init(std::ptr::null(), std::ptr::null_mut()) },
+        1
+    );
+    let bad_host_v1 = CliproxyHostApi {
+        abi_version: 99,
+        host_ctx: std::ptr::null_mut(),
+        call: Some(mock_v1_host_call),
+        free_buffer: None,
+    };
+    assert_eq!(
+        unsafe { cliproxy_plugin_init(&bad_host_v1, &mut plugin_v1) },
+        1
+    );
+    let valid_host_v1 = CliproxyHostApi {
+        abi_version: ABI_VERSION,
+        host_ctx: std::ptr::null_mut(),
+        call: Some(mock_v1_host_call),
+        free_buffer: None,
+    };
+    assert_eq!(
+        unsafe { cliproxy_plugin_init(&valid_host_v1, &mut plugin_v1) },
+        0
+    );
+    assert_eq!(plugin_v1.abi_version, ABI_VERSION);
+    assert_eq!(active_abi_version(), 1);
+
+    let v1_call = plugin_v1.call.expect("v1 call fn");
+    let v1_free = plugin_v1.free_buffer.expect("v1 free_buffer fn");
+    let v1_shutdown = plugin_v1.shutdown.expect("v1 shutdown fn");
+
+    // Null method returns 1 with error envelope.
+    let mut out = CliproxyBuffer {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    };
+    assert_eq!(
+        unsafe { v1_call(std::ptr::null(), std::ptr::null(), 0, &mut out) },
+        1
+    );
+    assert!(!out.ptr.is_null() && out.len > 0);
+    let null_err = unsafe { std::slice::from_raw_parts(out.ptr, out.len).to_vec() };
+    unsafe { v1_free(out.ptr as *mut c_void, out.len) };
+    assert_eq!(decode_envelope(&null_err)["ok"], false);
+
+    // METHOD_PLUGIN_QUIESCE returns 0 and ok envelope.
+    let quiesce_c = CString::new(METHOD_PLUGIN_QUIESCE).expect("quiesce cstr");
+    out = CliproxyBuffer {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    };
+    assert_eq!(
+        unsafe { v1_call(quiesce_c.as_ptr(), std::ptr::null(), 0, &mut out) },
+        0
+    );
+    let quiesce_bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len).to_vec() };
+    unsafe { v1_free(out.ptr as *mut c_void, out.len) };
+    assert_eq!(decode_envelope(&quiesce_bytes)["ok"], true);
+
+    // METHOD_PLUGIN_REGISTER via C ABI v1.
+    let reg_c = CString::new(METHOD_PLUGIN_REGISTER).expect("register cstr");
+    let reg_req = serde_json::to_vec(&json!({
+        "config_yaml": BASE64.encode(reg_yaml),
+        "schema_version": 16
+    }))
+    .expect("encode v1 register");
+    out = CliproxyBuffer {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    };
+    assert_eq!(
+        unsafe { v1_call(reg_c.as_ptr(), reg_req.as_ptr(), reg_req.len(), &mut out) },
+        0
+    );
+    let reg_bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len).to_vec() };
+    unsafe { v1_free(out.ptr as *mut c_void, out.len) };
+    let reg_env = decode_envelope(&reg_bytes);
+    assert_eq!(reg_env["ok"], true);
+    assert_eq!(reg_env["result"]["schema_version"], 16);
+
+    // Null/zero free is a safe no-op; shutdown clears v1 host handle.
+    unsafe { v1_free(std::ptr::null_mut(), 0) };
+    unsafe { v1_shutdown() };
+    assert_eq!(active_abi_version(), 0);
+}
+
+#[test]
+fn config_from_yaml_bytes_validation_clamping_and_plain_descriptions() {
+    use crate::config::build_registration;
+
+    assert!(PluginConfig::from_yaml_bytes(&[0xff, 0xfe]).is_err());
+    assert!(PluginConfig::from_yaml_bytes(b"sticky_session_scheduler: [unclosed").is_err());
+
+    for empty in [b"".as_slice(), b"   \n\t ", b"null", b"~"] {
+        assert_eq!(
+            PluginConfig::from_yaml_bytes(empty).expect("empty/null yaml should use defaults"),
+            PluginConfig::default()
+        );
+    }
+
+    let clamped = PluginConfig::from_yaml_bytes(
+        br#"
+max_in_flight_per_auth: 0
+thinking_catalog_refresh_sec: 15
+sticky_session_ttl_sec: 10
+thinking_catalog_url: "  disabled  "
+cooldown_state_dir: "  /tmp/cds  "
+quota_state_path: "  none  "
+session_restore_state_path: "  off  "
+"#,
+    )
+    .expect("valid clamped yaml");
+    assert_eq!(clamped.max_in_flight_per_auth, 1);
+    assert_eq!(clamped.thinking_catalog_refresh_sec, 60);
+    assert_eq!(clamped.sticky_session_ttl_sec, 60);
+    assert_eq!(clamped.thinking_catalog_url, "disabled");
+    assert_eq!(clamped.cooldown_state_dir, "/tmp/cds");
+    assert_eq!(clamped.quota_state_path, "none");
+    assert_eq!(clamped.session_restore_state_path, "off");
+
+    let zero_defaults = PluginConfig::from_yaml_bytes(
+        br#"
+thinking_catalog_refresh_sec: 0
+sticky_session_ttl_sec: 0
+"#,
+    )
+    .expect("valid zero defaults yaml");
+    assert_eq!(zero_defaults.thinking_catalog_refresh_sec, 10_800);
+    assert_eq!(zero_defaults.sticky_session_ttl_sec, 5_400);
+
+    let upper_clamped = PluginConfig::from_yaml_bytes(
+        br#"
+max_in_flight_per_auth: 999
+session_spread_window_sec: 9999
+thinking_catalog_refresh_sec: 999999
+sticky_session_ttl_sec: 999999
+sticky_max_failover_hops: 5000
+"#,
+    )
+    .expect("valid upper-clamped yaml");
+    assert_eq!(upper_clamped.max_in_flight_per_auth, 64);
+    assert_eq!(upper_clamped.session_spread_window_sec, 3_600);
+    assert_eq!(upper_clamped.thinking_catalog_refresh_sec, 86_400);
+    assert_eq!(upper_clamped.sticky_session_ttl_sec, 86_400);
+    assert_eq!(upper_clamped.sticky_max_failover_hops, 1_000);
+
+    let low_spread = PluginConfig::from_yaml_bytes(b"session_spread_window_sec: 5\n")
+        .expect("valid low spread yaml");
+    assert_eq!(low_spread.session_spread_window_sec, 10);
+
+    let reg = build_registration(16, &PluginConfig::default());
+    for field in reg.metadata.config_fields {
+        assert!(
+            !field.description.contains('\''),
+            "ConfigField `{}` description must not contain single quotes: {}",
+            field.name,
+            field.description
+        );
+        assert!(
+            !field.description.contains('`'),
+            "ConfigField `{}` description must not contain backticks: {}",
+            field.name,
+            field.description
+        );
+    }
+}
+
+#[test]
+fn session_restore_disabled_sentinels_do_not_create_literal_file() {
+    use crate::abi::METHOD_SESSION_BINDING_RESTORE_EVENT;
+
+    for sentinel in ["disabled", "NONE", " off "] {
+        let trimmed = sentinel.trim();
+        let existed_before = std::path::Path::new(trimmed).exists();
+
+        let rt = PluginRuntime::default();
+        let yaml = format!(
+            "sticky_session_scheduler: false\nsession_restore_state_path: \"{sentinel}\"\n"
+        );
+        let reg_env = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_PLUGIN_REGISTER,
+            &serde_json::to_vec(&json!({
+                "config_yaml": BASE64.encode(yaml.as_bytes()),
+                "schema_version": 16
+            }))
+            .expect("encode register"),
+        ));
+        assert_eq!(reg_env["ok"], true);
+        assert_eq!(
+            reg_env["result"]["capabilities"]["session_binding_restorer"],
+            true
+        );
+
+        let _ = dispatch_with_runtime(
+            &rt,
+            METHOD_SESSION_BINDING_RESTORE_EVENT,
+            &serde_json::to_vec(&json!({
+                "kind": "committed",
+                "binding_key": format!("bk-{trimmed}"),
+                "session_key": format!("sk-{trimmed}"),
+                "provider": "antigravity",
+                "auth_id": "ag-1",
+                "observed_at": "2026-12-22T10:00:00Z",
+                "expires_at": "2099-12-22T12:00:00Z",
+                "committed": true,
+                "sequence": 1
+            }))
+            .expect("encode event"),
+        );
+
+        let status = rt.with_restore(|r| r.status_json());
+        assert_eq!(
+            status["state_path_configured"], false,
+            "sentinel `{sentinel}` must disable restore state file persistence"
+        );
+        if !existed_before {
+            assert!(
+                !std::path::Path::new(trimmed).exists(),
+                "sentinel `{sentinel}` must not create a literal file named `{trimmed}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn management_status_v8_alias_and_405_on_non_get() {
+    let rt = PluginRuntime::default();
+
+    for path in [
+        "/agy-bridge/status",
+        "/v0/management/agy-bridge/status",
+        "/v8/management/agy-bridge/status",
+    ] {
+        for method in ["POST", "PUT", "DELETE"] {
+            let env = decode_envelope(&dispatch_with_runtime(
+                &rt,
+                METHOD_MANAGEMENT_HANDLE,
+                &serde_json::to_vec(&json!({ "Method": method, "Path": path }))
+                    .expect("encode req"),
+            ));
+            assert_eq!(env["ok"], true);
+            assert_eq!(
+                env["result"]["StatusCode"], 405,
+                "expected 405 for {method} {path}"
+            );
+        }
+    }
+
+    for v8_path in [
+        "/v8/management/agy-bridge/status",
+        "/v8/management/agy-bridge/status/",
+    ] {
+        let env = decode_envelope(&dispatch_with_runtime(
+            &rt,
+            METHOD_MANAGEMENT_HANDLE,
+            &serde_json::to_vec(&json!({ "Method": "GET", "Path": v8_path }))
+                .expect("encode req"),
+        ));
+        assert_eq!(env["ok"], true);
+        assert_eq!(env["result"]["StatusCode"], 200, "expected 200 for {v8_path}");
+        let body = BASE64
+            .decode(env["result"]["Body"].as_str().expect("body"))
+            .expect("b64");
+        let parsed: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(parsed["plugin"]["name"], PLUGIN_NAME);
+    }
 }
