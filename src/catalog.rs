@@ -194,23 +194,48 @@ pub type ResolvedModelListCatalog = (
 pub struct HostCatalogSnapshot {
     /// `model_id_lower -> Vec<HostCatalogRecord>` carrying thinking flags and full model metadata.
     by_model_id: HashMap<String, Vec<HostCatalogRecord>>,
+    /// `entry_name_lower -> unique canonical IDs` (only where `entry.name` differs from `entry.id`).
+    by_entry_name: HashMap<String, Vec<String>>,
+    /// `display_name_lower -> unique canonical IDs` (only where `entry.display_name` differs from `entry.id`).
+    by_display_name: HashMap<String, Vec<String>>,
     pub model_count: usize,
     pub thinking_count: usize,
+}
+
+fn push_unique_alias(
+    map: &mut HashMap<String, Vec<String>>,
+    raw_alias: &str,
+    canonical_id: &str,
+    id_lower: &str,
+) {
+    let alias = strip_models_prefix(raw_alias).trim().to_ascii_lowercase();
+    if alias.is_empty() || alias == id_lower {
+        return;
+    }
+    let list = map.entry(alias).or_default();
+    if !list.iter().any(|existing| existing.eq_ignore_ascii_case(canonical_id)) {
+        list.push(canonical_id.to_string());
+    }
 }
 
 impl HostCatalogSnapshot {
     pub fn from_entries(entries: &[HostModelCatalogEntry]) -> Self {
         let mut by_model_id: HashMap<String, Vec<HostCatalogRecord>> = HashMap::new();
+        let mut by_entry_name: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_display_name: HashMap<String, Vec<String>> = HashMap::new();
         let mut thinking_ids: HashSet<String> = HashSet::new();
         let mut all_ids: HashSet<String> = HashSet::new();
 
         for entry in entries {
             // Preserve parenthesized thinking directives (e.g. `model(none)`, `model(high)`)
             // in the host catalog key so they never collide with the base model entry.
-            let id = strip_models_prefix(&entry.id).trim().to_ascii_lowercase();
+            let canonical_id = strip_models_prefix(&entry.id).trim();
+            let id = canonical_id.to_ascii_lowercase();
             if id.is_empty() {
                 continue;
             }
+            push_unique_alias(&mut by_entry_name, &entry.name, canonical_id, &id);
+            push_unique_alias(&mut by_display_name, &entry.display_name, canonical_id, &id);
             all_ids.insert(id.clone());
             let (levels_opt, is_thinking) = match entry.thinking.as_ref() {
                 Some(t) => {
@@ -250,6 +275,8 @@ impl HostCatalogSnapshot {
 
         Self {
             by_model_id,
+            by_entry_name,
+            by_display_name,
             model_count: all_ids.len(),
             thinking_count: thinking_ids.len(),
         }
@@ -257,6 +284,31 @@ impl HostCatalogSnapshot {
 
     pub fn is_empty(&self) -> bool {
         self.by_model_id.is_empty()
+    }
+
+    /// Resolves a non-ID `/v1beta/models` `name` (emitted when a CPA provider puts a human
+    /// label in `ModelInfo.Name` / `DisplayName`) back to its unique canonical `ModelInfo.ID`.
+    /// Never rewrites real model IDs or ambiguous aliases shared by distinct IDs.
+    pub fn resolve_canonical_id(
+        &self,
+        raw_name: &str,
+        entry_display_name: Option<&str>,
+    ) -> Option<String> {
+        let trimmed = strip_models_prefix(raw_name).trim();
+        let raw_clean = trimmed.to_ascii_lowercase();
+        if raw_clean.is_empty() || self.by_model_id.contains_key(&raw_clean) {
+            return None;
+        }
+        if let Some(ids) = self.by_entry_name.get(&raw_clean) {
+            return (ids.len() == 1).then(|| ids[0].clone());
+        }
+        let matches_display = entry_display_name
+            .map(str::trim)
+            .is_some_and(|dn| !dn.is_empty() && dn.eq_ignore_ascii_case(trimmed));
+        if matches_display && let Some(ids) = self.by_display_name.get(&raw_clean) {
+            return (ids.len() == 1).then(|| ids[0].clone());
+        }
+        None
     }
 
     pub fn lookup(&self, model_id: &str, active_providers: Option<&[String]>) -> ThinkingLookup {
@@ -1640,15 +1692,33 @@ pub fn enrich_gemini_model_entry_with_catalog(
     )
 }
 
+fn is_only_chat_completions_str(methods: &[String]) -> bool {
+    methods.len() == 1 && methods[0].eq_ignore_ascii_case("chat.completions")
+}
+
+fn allows_gemini_text_output(obj: &Map<String, Value>) -> bool {
+    obj.get("supportedOutputModalities")
+        .and_then(Value::as_array)
+        .is_none_or(|mods| {
+            mods.is_empty()
+                || mods
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|m| m.eq_ignore_ascii_case("text"))
+        })
+}
+
 fn needs_generation_methods_backfill(obj: &Map<String, Value>) -> bool {
     obj.get("supportedGenerationMethods")
         .and_then(Value::as_array)
         .is_none_or(|arr| {
             arr.is_empty()
                 || (arr.len() == 1
-                    && arr[0]
-                        .as_str()
-                        .is_some_and(|m| m.eq_ignore_ascii_case("generateContent")))
+                    && arr[0].as_str().is_some_and(|m| {
+                        m.eq_ignore_ascii_case("generateContent")
+                            || (m.eq_ignore_ascii_case("chat.completions")
+                                && allows_gemini_text_output(obj))
+                    }))
         })
 }
 
@@ -1718,7 +1788,10 @@ fn backfill_from_host_metadata(
         changed = true;
     }
 
-    if !meta.supported_generation_methods.is_empty() && needs_generation_methods_backfill(obj) {
+    if !meta.supported_generation_methods.is_empty()
+        && !is_only_chat_completions_str(&meta.supported_generation_methods)
+        && needs_generation_methods_backfill(obj)
+    {
         obj.insert(
             "supportedGenerationMethods".to_string(),
             json!(meta.supported_generation_methods),
@@ -1793,10 +1866,18 @@ pub fn enrich_gemini_model_entry_full(
         .unwrap_or("")
         .trim()
         .to_string();
-    let bare_id = strip_models_prefix(&raw_name);
-    if bare_id.is_empty() {
+    let raw_bare_id = strip_models_prefix(&raw_name);
+    if raw_bare_id.is_empty() {
         return false;
     }
+
+    let resolved_id = host_catalog
+        .filter(|hc| !hc.is_empty())
+        .and_then(|hc| {
+            let display_name = obj.get("displayName").and_then(Value::as_str);
+            hc.resolve_canonical_id(raw_bare_id, display_name)
+        });
+    let bare_id = resolved_id.as_deref().unwrap_or(raw_bare_id);
 
     let canonical_name = format!("models/{bare_id}");
     let mut changed = false;

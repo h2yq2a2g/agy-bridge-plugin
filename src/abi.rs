@@ -1027,6 +1027,8 @@ pub struct HostModelCatalogEntry {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub display_name: String,
     #[serde(default)]
     pub version: String,

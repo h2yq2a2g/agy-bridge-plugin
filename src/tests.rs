@@ -4962,3 +4962,291 @@ fn management_status_v8_alias_and_405_on_non_get() {
         assert_eq!(parsed["plugin"]["name"], PLUGIN_NAME);
     }
 }
+
+#[test]
+fn canonicalizes_display_name_v1beta_models_and_normalizes_chat_completions_methods() {
+    use crate::abi::{HostModelCatalogEntry, HostModelCatalogThinking};
+    use crate::catalog::{HostCatalogSnapshot, ThinkingCatalog, rewrite_model_list_bytes_full};
+
+    let host_cat = HostCatalogSnapshot::from_entries(&[
+        HostModelCatalogEntry {
+            id: "deepseek-v4.1-flash-free".to_string(),
+            name: "DeepSeek V4.1 Flash 1214 Free".to_string(),
+            display_name: "DeepSeek V4.1 Flash 1214 Free".to_string(),
+            supported_generation_methods: vec!["chat.completions".to_string()],
+            supported_output_modalities: vec!["text".to_string()],
+            thinking: Some(HostModelCatalogThinking {
+                levels: vec!["low".to_string(), "high".to_string(), "max".to_string()],
+                ..Default::default()
+            }),
+            providers: vec!["opencode-zen-free-oauth".to_string()],
+            ..Default::default()
+        },
+        HostModelCatalogEntry {
+            id: "nemotron-3.5-super-vl-free".to_string(),
+            name: "Nemotron 3.5 Super VL Free".to_string(),
+            display_name: "Nemotron 3.5 Super VL Free".to_string(),
+            supported_generation_methods: vec!["chat.completions".to_string()],
+            supported_output_modalities: vec!["text".to_string()],
+            thinking: Some(HostModelCatalogThinking {
+                levels: vec![
+                    "none".to_string(),
+                    "minimal".to_string(),
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string(),
+                ],
+                ..Default::default()
+            }),
+            providers: vec!["opencode-zen-free-oauth".to_string()],
+            ..Default::default()
+        },
+        HostModelCatalogEntry {
+            id: "hy4-flash-free".to_string(),
+            name: "Hy4.1 flash Free".to_string(),
+            display_name: "Hy4.1 flash Free".to_string(),
+            supported_generation_methods: vec!["chat.completions".to_string()],
+            supported_output_modalities: vec!["text".to_string()],
+            thinking: Some(HostModelCatalogThinking {
+                levels: vec!["none".to_string(), "high".to_string()],
+                ..Default::default()
+            }),
+            providers: vec!["opencode-zen-free-oauth".to_string()],
+            ..Default::default()
+        },
+        HostModelCatalogEntry {
+            id: "big-pickle".to_string(),
+            name: "Big Pickle".to_string(),
+            display_name: "Big Pickle".to_string(),
+            supported_generation_methods: vec!["chat.completions".to_string()],
+            supported_output_modalities: vec!["text".to_string()],
+            thinking: None,
+            providers: vec!["opencode-zen-free-oauth".to_string()],
+            ..Default::default()
+        },
+        // Same canonical ID repeated across two providers stays unambiguous.
+        HostModelCatalogEntry {
+            id: "shared-id-model".to_string(),
+            name: "Shared ID Label".to_string(),
+            display_name: "Shared ID Label".to_string(),
+            thinking: Some(HostModelCatalogThinking {
+                levels: vec!["low".to_string(), "high".to_string()],
+                ..Default::default()
+            }),
+            providers: vec!["provider-a".to_string()],
+            ..Default::default()
+        },
+        HostModelCatalogEntry {
+            id: "shared-id-model".to_string(),
+            name: "Shared ID Label".to_string(),
+            display_name: "Shared ID Label".to_string(),
+            thinking: Some(HostModelCatalogThinking {
+                levels: vec!["low".to_string(), "high".to_string()],
+                ..Default::default()
+            }),
+            providers: vec!["provider-b".to_string()],
+            ..Default::default()
+        },
+        // Entry where `name` differs from `display_name` still resolves via `by_entry_name`.
+        HostModelCatalogEntry {
+            id: "name-only-canon".to_string(),
+            name: "Internal Label Name".to_string(),
+            display_name: "Different Display Name".to_string(),
+            thinking: Some(HostModelCatalogThinking {
+                levels: vec!["low".to_string(), "medium".to_string()],
+                ..Default::default()
+            }),
+            providers: vec!["custom-provider".to_string()],
+            ..Default::default()
+        },
+        // Two distinct IDs sharing the same display/entry name are ambiguous and must NOT rewrite.
+        HostModelCatalogEntry {
+            id: "ambig-a".to_string(),
+            name: "Ambiguous Model".to_string(),
+            display_name: "Ambiguous Model".to_string(),
+            ..Default::default()
+        },
+        HostModelCatalogEntry {
+            id: "ambig-b".to_string(),
+            name: "Ambiguous Model".to_string(),
+            display_name: "Ambiguous Model".to_string(),
+            ..Default::default()
+        },
+        // Real model ID matching another entry's display_name must never be rewritten.
+        HostModelCatalogEntry {
+            id: "Real Label".to_string(),
+            display_name: "Real Label".to_string(),
+            ..Default::default()
+        },
+        HostModelCatalogEntry {
+            id: "shadowed-id".to_string(),
+            display_name: "Real Label".to_string(),
+            thinking: Some(HostModelCatalogThinking {
+                levels: vec!["low".to_string(), "high".to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        // Display name only match where `/v1beta/models` name != displayName must NOT rewrite.
+        HostModelCatalogEntry {
+            id: "safe-normal".to_string(),
+            display_name: "Normal Display".to_string(),
+            ..Default::default()
+        },
+        // Non-text output model with `chat.completions` must keep its original methods.
+        HostModelCatalogEntry {
+            id: "non-text-chat-model".to_string(),
+            supported_generation_methods: vec!["chat.completions".to_string()],
+            supported_output_modalities: vec!["image".to_string()],
+            ..Default::default()
+        },
+    ]);
+
+    let empty_models_cat = ThinkingCatalog::from_json_slices(
+        br#"{"gemini":[{"id":"placeholder-only"}]}"#,
+        None,
+        "test".to_string(),
+    )
+    .expect("parse");
+
+    // Verify `providers_by_model` lookup runs on the canonical ID after resolution.
+    let mut providers_by_model = std::collections::HashMap::new();
+    providers_by_model.insert(
+        "shared-id-model".to_string(),
+        vec!["provider-a".to_string()],
+    );
+
+    let input = json!({
+        "models": [
+            {
+                "name": "models/DeepSeek V4.1 Flash 1214 Free",
+                "displayName": "DeepSeek V4.1 Flash 1214 Free",
+                "supportedGenerationMethods": ["chat.completions"],
+                "supportedOutputModalities": ["text"],
+                "thinking": false
+            },
+            {
+                "name": "models/Nemotron 3.5 Super VL Free",
+                "displayName": "Nemotron 3.5 Super VL Free",
+                "supportedGenerationMethods": ["chat.completions"],
+                "supportedOutputModalities": ["text"],
+                "thinking": false
+            },
+            {
+                "name": "models/Hy4.1 flash Free",
+                "displayName": "Hy4.1 flash Free",
+                "supportedGenerationMethods": ["chat.completions"],
+                "supportedOutputModalities": ["text"],
+                "thinking": false
+            },
+            {
+                "name": "models/Big Pickle",
+                "displayName": "Big Pickle",
+                "supportedGenerationMethods": ["chat.completions"],
+                "supportedOutputModalities": ["text"],
+                "thinking": false
+            },
+            {
+                "name": "models/Shared ID Label",
+                "displayName": "Shared ID Label",
+                "thinking": false
+            },
+            {
+                "name": "models/Internal Label Name",
+                "displayName": "Different Display Name",
+                "thinking": false
+            },
+            {
+                "name": "models/Ambiguous Model",
+                "displayName": "Ambiguous Model",
+                "thinking": false
+            },
+            {
+                "name": "models/Real Label",
+                "displayName": "Real Label",
+                "thinking": false
+            },
+            {
+                "name": "models/safe-normal",
+                "displayName": "Normal Display",
+                "thinking": false
+            },
+            {
+                "name": "models/non-text-chat-model",
+                "supportedGenerationMethods": ["chat.completions"],
+                "supportedOutputModalities": ["image"],
+                "thinking": false
+            }
+        ]
+    });
+
+    let resp = rewrite_model_list_bytes_full(
+        &serde_json::to_vec(&input).expect("encode"),
+        &PluginConfig::default(),
+        &empty_models_cat,
+        Some(&providers_by_model),
+        Some(&host_cat),
+    )
+    .expect("must rewrite");
+    let parsed: Value =
+        serde_json::from_slice(resp.body.as_deref().expect("body")).expect("json");
+    let models = parsed["models"].as_array().expect("models");
+
+    assert_eq!(models[0]["name"], "models/deepseek-v4.1-flash-free");
+    assert_eq!(models[0]["thinking"], true);
+    assert_eq!(
+        models[0]["supportedThinkingLevels"],
+        json!(["low", "high", "max"])
+    );
+    assert_eq!(models[0]["defaultThinkingLevel"], "high");
+    assert_eq!(
+        models[0]["supportedGenerationMethods"],
+        json!(["generateContent", "streamGenerateContent", "countTokens"])
+    );
+
+    assert_eq!(models[1]["name"], "models/nemotron-3.5-super-vl-free");
+    assert_eq!(models[1]["thinking"], true);
+    assert_eq!(
+        models[1]["supportedThinkingLevels"],
+        json!(["minimal", "low", "medium", "high", "xhigh"])
+    );
+    assert_eq!(models[1]["defaultThinkingLevel"], "medium");
+
+    assert_eq!(models[2]["name"], "models/hy4-flash-free");
+    assert_eq!(models[2]["thinking"], true);
+    assert!(models[2].get("supportedThinkingLevels").is_none());
+
+    assert_eq!(models[3]["name"], "models/big-pickle");
+    assert_eq!(models[3]["thinking"], false);
+    assert_eq!(
+        models[3]["supportedGenerationMethods"],
+        json!(["generateContent", "streamGenerateContent", "countTokens"])
+    );
+
+    assert_eq!(models[4]["name"], "models/shared-id-model");
+    assert_eq!(models[4]["thinking"], true);
+    assert_eq!(models[4]["supportedThinkingLevels"], json!(["low", "high"]));
+
+    assert_eq!(models[5]["name"], "models/name-only-canon");
+    assert_eq!(models[5]["thinking"], true);
+    assert_eq!(
+        models[5]["supportedThinkingLevels"],
+        json!(["low", "medium"])
+    );
+
+    assert_eq!(models[6]["name"], "models/Ambiguous Model");
+    assert_eq!(models[6]["thinking"], false);
+
+    assert_eq!(models[7]["name"], "models/Real Label");
+    assert_eq!(models[7]["thinking"], false);
+
+    assert_eq!(models[8]["name"], "models/safe-normal");
+    assert_eq!(models[8]["thinking"], false);
+
+    assert_eq!(models[9]["name"], "models/non-text-chat-model");
+    assert_eq!(
+        models[9]["supportedGenerationMethods"],
+        json!(["chat.completions"])
+    );
+}
